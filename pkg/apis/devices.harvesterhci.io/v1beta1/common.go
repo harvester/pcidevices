@@ -1,8 +1,9 @@
 package v1beta1
 
 const (
-	DeviceAllocationKey = "harvesterhci.io/deviceAllocationDetails"
-	GPUPodsByNodeName   = "harvesterhci.io/gpu-pods-by-node"
+	DeviceAllocationKey    = "harvesterhci.io/deviceAllocationDetails"
+	GPUPodsByNodeName      = "harvesterhci.io/gpu-pods-by-node"
+	VMByHostDeviceSpecName = "harvesterhci.io/vm-by-host-device-spec-name"
 )
 
 type AllocationDetails struct {

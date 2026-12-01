@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	VMByPCIDeviceClaim = "harvesterhci.io/vm-by-pcideviceclaim"
-	VMByUSBDeviceClaim = "harvesterhci.io/vm-by-usbdeviceclaim"
-	VMByVGPU           = "harvesterhci.io/vm-by-vgpu"
+	VMByPCIDeviceClaim     = "harvesterhci.io/vm-by-pcideviceclaim"
+	VMByUSBDeviceClaim     = "harvesterhci.io/vm-by-usbdeviceclaim"
+	VMByVGPU               = "harvesterhci.io/vm-by-vgpu"
+	VMByHostDeviceSpecName = "harvesterhci.io/vm-by-host-device-spec-name"
 )
 
 type VirtualMachineClient func(string) kubevirtv1.VirtualMachineInterface
@@ -84,7 +85,6 @@ func (c VirtualMachineCache) List(namespace string, selector labels.Selector) ([
 }
 
 func (c VirtualMachineCache) AddIndexer(_ string, _ generic.Indexer[*kubevirtv1api.VirtualMachine]) {
-	panic("implement me")
 }
 
 func (c VirtualMachineCache) GetByIndex(indexName, key string) ([]*kubevirtv1api.VirtualMachine, error) {
@@ -103,6 +103,24 @@ func (c VirtualMachineCache) GetByIndex(indexName, key string) ([]*kubevirtv1api
 			}
 			if slices.Contains(deviceInfo, key) {
 				vms = append(vms, vm)
+			}
+		}
+		return vms, nil
+	case VMByHostDeviceSpecName:
+		var vms []*kubevirtv1api.VirtualMachine
+		vmList, err := c.List("", labels.NewSelector())
+		if err != nil {
+			return nil, err
+		}
+
+		for _, vm := range vmList {
+			if vm.Spec.Template != nil {
+				for _, hd := range vm.Spec.Template.Spec.Domain.Devices.HostDevices {
+					if hd.Name == key {
+						vms = append(vms, vm)
+						break
+					}
+				}
 			}
 		}
 		return vms, nil
