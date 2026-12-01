@@ -43,11 +43,43 @@ type DeviceHandler interface {
 	GetDeviceDriver(basepath string, pciAddress string) (string, error)
 	GetDeviceNumaNode(basepath string, pciAddress string) (numaNode int)
 	GetDevicePCIID(basepath string, pciAddress string) (string, error)
+	IsDeviceReady(basepath string, pciAddress string, isVGPU bool) bool
 }
 
 type DeviceUtilsHandler struct{}
 
 var Handler DeviceHandler
+
+// IsDeviceReady checks if a PCI or vGPU device is physically ready to be used.
+// If isVGPU is true, sysfs nvidia/current_vgpu_type must be non-zero (profile configured).
+// For standard PCI passthrough devices, the driver in use must be vfio-pci.
+func (h *DeviceUtilsHandler) IsDeviceReady(basepath string, pciAddress string, isVGPU bool) bool {
+	pciDevicePath := filepath.Join(basepath, pciAddress)
+	if _, err := os.Stat(pciDevicePath); err != nil {
+		return false
+	}
+
+	// 1. If this is a vGPU device, verify the vGPU profile in sysfs
+	if isVGPU {
+		currentVGPUTypePath := filepath.Join(pciDevicePath, "nvidia", "current_vgpu_type")
+		data, err := os.ReadFile(currentVGPUTypePath)
+		if err != nil {
+			return false
+		}
+		vgpuType := strings.TrimSpace(string(data))
+		// "0" or empty indicates the vGPU is disabled / unconfigured (e.g. after reboot)
+		return vgpuType != "0" && vgpuType != ""
+	}
+
+	// 2. For standard PCI passthrough, check if the driver is bound to vfio-pci
+	driverLink := filepath.Join(pciDevicePath, "driver")
+	target, err := os.Readlink(driverLink)
+	if err != nil {
+		return false
+	}
+	_, driver := filepath.Split(target)
+	return driver == "vfio-pci"
+}
 
 // getDeviceIOMMUGroup gets devices iommu_group
 // e.g. /sys/bus/pci/devices/0000\:65\:00.0/iommu_group -> ../../../../../kernel/iommu_groups/45

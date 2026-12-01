@@ -53,6 +53,7 @@ type PCIDevice struct {
 	pciAddress string
 	iommuGroup string
 	numaNode   int
+	isVGPU     bool
 }
 
 type PCIDevicePlugin struct {
@@ -72,6 +73,7 @@ type PCIDevicePlugin struct {
 	deregistered  chan struct{}
 	starter       *DeviceStarter
 	ctx           context.Context
+	isVGPU        bool
 }
 
 type DeviceStarter struct {
@@ -99,7 +101,7 @@ func (d *PCIDevice) GetID() string {
 	return d.pciID
 }
 
-func NewPCIDevicePlugin(ctx context.Context, pciDevices []*PCIDevice, resourceName string) *PCIDevicePlugin {
+func NewPCIDevicePlugin(ctx context.Context, pciDevices []*PCIDevice, resourceName string, isVGPU bool) *PCIDevicePlugin {
 	serverSock := SocketPath(strings.ReplaceAll(resourceName, "/", "-"))
 	iommuToPCIMap := make(map[string]string)
 
@@ -114,7 +116,7 @@ func NewPCIDevicePlugin(ctx context.Context, pciDevices []*PCIDevice, resourceNa
 		devicePath:    vfioDevicePath,
 		deviceRoot:    util.HostRootMount,
 		iommuToPCIMap: iommuToPCIMap,
-		health:        make(chan deviceHealth),
+		health:        make(chan deviceHealth, 50),
 		initialized:   false,
 		lock:          &sync.Mutex{},
 		starter: &DeviceStarter{
@@ -122,7 +124,8 @@ func NewPCIDevicePlugin(ctx context.Context, pciDevices []*PCIDevice, resourceNa
 			stopChan: make(chan struct{}),
 			backoff:  defaultBackoffTime,
 		},
-		ctx: ctx,
+		ctx:    ctx,
+		isVGPU: isVGPU,
 	}
 	return dpi
 }
@@ -130,9 +133,13 @@ func NewPCIDevicePlugin(ctx context.Context, pciDevices []*PCIDevice, resourceNa
 func constructDPIdevices(pciDevices []*PCIDevice, iommuToPCIMap map[string]string) (devs []*pluginapi.Device) {
 	for _, pciDevice := range pciDevices {
 		iommuToPCIMap[pciDevice.pciAddress] = pciDevice.iommuGroup
+		health := pluginapi.Unhealthy
+		if Handler.IsDeviceReady(pciBasePath, pciDevice.pciAddress, pciDevice.isVGPU) {
+			health = pluginapi.Healthy
+		}
 		dpiDev := &pluginapi.Device{
 			ID:     string(pciDevice.pciID),
-			Health: pluginapi.Unhealthy,
+			Health: health,
 		}
 		if pciDevice.numaNode >= 0 {
 			numaInfo := &pluginapi.NUMANode{
@@ -226,11 +233,13 @@ func (dp *PCIDevicePlugin) ListAndWatch(_ *pluginapi.Empty, s pluginapi.DevicePl
 	for {
 		select {
 		case devHealth := <-dp.health:
+			dp.lock.Lock()
 			for _, dev := range dp.devs {
 				if devHealth.DevID == dev.ID {
 					dev.Health = devHealth.Health
 				}
 			}
+			dp.lock.Unlock()
 			if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs}); err != nil {
 				return err
 			}
@@ -325,9 +334,10 @@ func (dp *PCIDevicePlugin) healthCheck() error {
 				vfioDevice := filepath.Join(devicePath, iommuGroup)
 				err = watcher.Add(vfioDevice)
 				if err != nil {
-					return fmt.Errorf("failed to add the device %s to the watcher: %v", vfioDevice, err)
+					logger.Reason(err).Infof("could not add device path %s to watcher yet, will be probed periodically", vfioDevice)
+				} else {
+					monitoredDevices[dev.ID] = vfioDevice
 				}
-				monitoredDevices[dev.ID] = vfioDevice
 			}
 		}
 	}
@@ -348,27 +358,71 @@ func (dp *PCIDevicePlugin) healthCheck() error {
 		return fmt.Errorf("failed to watch device-plugin socket: %v", err)
 	}
 
+	// Periodic health verification ticker to detect readiness changes (e.g. vGPU profile applied post-reboot)
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-dp.stop:
 			return nil
+		case <-ticker.C:
+			var periodicUpdates []deviceHealth
+			dp.lock.Lock()
+			for _, dev := range dp.devs {
+				// Optimization: if already Healthy, check sysfs existence with stat (lightweight).
+				// Only if dev is Unhealthy (waiting for profile/driver) do we perform the full check.
+				var ready bool
+				if dev.Health == pluginapi.Healthy {
+					if _, err := os.Stat(filepath.Join(pciBasePath, dev.ID)); err == nil {
+						ready = true
+					}
+				} else {
+					ready = Handler.IsDeviceReady(pciBasePath, dev.ID, dp.isVGPU)
+				}
+
+				if ready && dev.Health != pluginapi.Healthy {
+					logger.Infof("periodic probe: device %s is now ready, marking Healthy for %s", dev.ID, dp.resourceName)
+					periodicUpdates = append(periodicUpdates, deviceHealth{DevID: dev.ID, Health: pluginapi.Healthy})
+				} else if !ready && dev.Health != pluginapi.Unhealthy {
+					logger.Infof("periodic probe: device %s is not ready, marking Unhealthy for %s", dev.ID, dp.resourceName)
+					periodicUpdates = append(periodicUpdates, deviceHealth{DevID: dev.ID, Health: pluginapi.Unhealthy})
+				}
+			}
+			dp.lock.Unlock()
+
+			for _, update := range periodicUpdates {
+				select {
+				case dp.health <- update:
+				case <-dp.stop:
+					return nil
+				}
+			}
 		case err := <-watcher.Errors:
 			logger.Reason(err).Errorf("error watching devices and device plugin directory")
 		case event := <-watcher.Events:
 			logger.V(4).Infof("health Event: %v", event)
 			if monDevID, exist := monitoredDevices[event.Name]; exist {
-				// Health in this case is if the device path actually exists
-				if event.Op == fsnotify.Create {
-					logger.Infof("monitored device %s appeared", dp.resourceName)
-					dp.health <- deviceHealth{
+				ready := Handler.IsDeviceReady(pciBasePath, monDevID, dp.isVGPU)
+				if event.Op == fsnotify.Create && ready {
+					logger.Infof("monitored device %s appeared and is ready", dp.resourceName)
+					select {
+					case dp.health <- deviceHealth{
 						DevID:  monDevID,
 						Health: pluginapi.Healthy,
+					}:
+					case <-dp.stop:
+						return nil
 					}
-				} else if (event.Op == fsnotify.Remove) || (event.Op == fsnotify.Rename) {
-					logger.Infof("monitored device %s disappeared", dp.resourceName)
-					dp.health <- deviceHealth{
+				} else if (event.Op == fsnotify.Remove) || (event.Op == fsnotify.Rename) || !ready {
+					logger.Infof("monitored device %s disappeared or is not ready", dp.resourceName)
+					select {
+					case dp.health <- deviceHealth{
 						DevID:  monDevID,
 						Health: pluginapi.Unhealthy,
+					}:
+					case <-dp.stop:
+						return nil
 					}
 				}
 			} else if event.Name == dp.socketPath && event.Op == fsnotify.Remove {

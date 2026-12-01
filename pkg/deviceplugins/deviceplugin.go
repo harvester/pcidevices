@@ -11,18 +11,24 @@ import (
 
 func (dp *PCIDevicePlugin) MarkPCIDeviceAsHealthy(_ string, pciAddress string) {
 	go func() {
-		dp.health <- deviceHealth{
+		select {
+		case dp.health <- deviceHealth{
 			DevID:  pciAddress,
 			Health: pluginapi.Healthy,
+		}:
+		case <-dp.stop:
 		}
 	}()
 }
 
 func (dp *PCIDevicePlugin) MarkPCIDeviceAsUnhealthy(pciAddress string) {
 	go func() {
-		dp.health <- deviceHealth{
+		select {
+		case dp.health <- deviceHealth{
 			DevID:  pciAddress,
 			Health: pluginapi.Unhealthy,
+		}:
+		case <-dp.stop:
 		}
 	}()
 }
@@ -44,6 +50,7 @@ func Create(ctx context.Context,
 	resourceName string,
 	pciAddressInitial string, // the initial PCI address to mark as healthy
 	pdsWithSameResourceName []*v1beta1.PCIDevice,
+	isVGPU bool,
 ) *PCIDevicePlugin {
 	// Check if there are any PCIDevicePlugins with that resourceName
 	pcidevs := make([]*PCIDevice, 0, len(pdsWithSameResourceName))
@@ -53,16 +60,15 @@ func Create(ctx context.Context,
 			driver:     pd.Status.KernelDriverInUse,
 			pciAddress: pd.Status.Address, // this redundancy is here to distinguish between the ID and the PCI Address. They have the same value but mean different things
 			iommuGroup: pd.Status.IOMMUGroup,
+			isVGPU:     isVGPU,
 		})
 	}
 	// Create the DevicePlugin
-	dp := NewPCIDevicePlugin(ctx, pcidevs, resourceName)
-	dp.MarkPCIDeviceAsHealthy(resourceName, pciAddressInitial)
-	return dp
+	return NewPCIDevicePlugin(ctx, pcidevs, resourceName, isVGPU)
 }
 
 // This function adds the PCIDevice to the device plugin, or creates the device plugin if it doesn't exist
-func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) error {
+func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim, isVGPU bool) error {
 	_, exists := dp.iommuToPCIMap[pd.Status.Address]
 
 	// made AddDevice idempotent to make reconciles easier
@@ -76,10 +82,21 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 			driver:     pd.Status.KernelDriverInUse,
 			pciAddress: pd.Status.Address,
 			iommuGroup: pd.Status.IOMMUGroup,
+			isVGPU:     isVGPU,
 		}}
 		devs := constructDPIdevices(pcidevs, dp.iommuToPCIMap)
 		dp.devs = append(dp.devs, devs...)
-		dp.MarkPCIDeviceAsHealthy(resourceName, pdc.Spec.Address)
+		if dp.Started() {
+			go func() {
+				select {
+				case dp.health <- deviceHealth{
+					DevID:  pdc.Spec.Address,
+					Health: devs[0].Health,
+				}:
+				case <-dp.stop:
+				}
+			}()
+		}
 	}
 
 	return nil
