@@ -147,6 +147,13 @@ func (vm *vmPCIMutator) generateHostDevicesPatch(vmObj *kubevirtv1.VirtualMachin
 			return nil, fmt.Errorf("error looking up pcidevice %s from cache: %v", v.Name, err)
 		}
 
+		// a device without a group yet (see iommuGroupCreatedOnProbe) must not pull in every other
+		// device without a group on the node
+		if pciDeviceObj.Status.IOMMUGroup == "" {
+			pciDevicesInVM = append(pciDevicesInVM, v.Name)
+			continue
+		}
+
 		pciDevices, err := vm.deviceCache.GetByIndex(IommuGroupByNode, fmt.Sprintf("%s-%s", pciDeviceObj.Status.NodeName, pciDeviceObj.Status.IOMMUGroup))
 		if err != nil {
 			logrus.Errorf("error looking up pcidevices for vm %s: %v", v.Name, err)
