@@ -4,12 +4,10 @@ import (
 	"fmt"
 	"reflect"
 
-	kubevirtctl "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
 	"github.com/harvester/harvester/pkg/webhook/types"
 	"github.com/sirupsen/logrus"
 	admissionregv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/json"
 	kubevirtv1 "kubevirt.io/api/core/v1"
@@ -25,12 +23,9 @@ const (
 	defaultGPUDevBasePath  = "/spec/template/spec/domain/devices/gpus"
 )
 
-func NewPCIVMMutator(deviceCache v1beta1.PCIDeviceCache, pciClaimCache v1beta1.PCIDeviceClaimCache, pciClaimClient v1beta1.PCIDeviceClaimClient, vmiCache kubevirtctl.VirtualMachineInstanceCache) types.Mutator {
+func NewPCIVMMutator(deviceCache v1beta1.PCIDeviceCache) types.Mutator {
 	return &vmPCIMutator{
-		deviceCache:    deviceCache,
-		pciClaimCache:  pciClaimCache,
-		pciClaimClient: pciClaimClient,
-		vmiCache:       vmiCache,
+		deviceCache: deviceCache,
 	}
 }
 
@@ -38,17 +33,7 @@ func NewPCIVMMutator(deviceCache v1beta1.PCIDeviceCache, pciClaimCache v1beta1.P
 // provided devices
 type vmPCIMutator struct {
 	types.DefaultMutator
-	deviceCache    v1beta1.PCIDeviceCache
-	pciClaimCache  v1beta1.PCIDeviceClaimCache
-	pciClaimClient v1beta1.PCIDeviceClaimClient
-	vmiCache       kubevirtctl.VirtualMachineInstanceCache
-}
-
-// pciDeviceWithOwners is used to track the owner of a device along with owner.
-// this is used to create additional pcidevice claims with the same username
-type pciDeviceWithOwners struct {
-	device *devicesv1beta1.PCIDevice
-	owner  string
+	deviceCache v1beta1.PCIDeviceCache
 }
 
 // Mutator is applied on create/update requests as pcidevices can be added during these two operations
@@ -71,7 +56,7 @@ func (vm *vmPCIMutator) Create(_ *types.Request, newObj runtime.Object) (types.P
 
 	var patches types.PatchOps
 	if len(vmObj.Spec.Template.Spec.Domain.Devices.HostDevices) != 0 {
-		hostPatches, err := vm.generateHostDevicesPatch(vmObj)
+		hostPatches, _, err := vm.generateHostDevicesPatch(vmObj)
 		if err != nil {
 			return patches, fmt.Errorf("error generating hostdevices patch for vm %s/%s: %w", vmObj.Namespace, vmObj.Name, err)
 		}
@@ -93,12 +78,20 @@ func (vm *vmPCIMutator) Update(_ *types.Request, oldObj runtime.Object, newObj r
 	oldVMObj := oldObj.(*kubevirtv1.VirtualMachine)
 
 	var patches types.PatchOps
+	var addedHostDevices []kubevirtv1.HostDevice
+
 	if !reflect.DeepEqual(oldVMObj.Spec.Template.Spec.Domain.Devices.HostDevices, vmObj.Spec.Template.Spec.Domain.Devices.HostDevices) {
-		hostPatches, err := vm.generateHostDevicesPatch(vmObj)
+		hostPatches, addedDevices, err := vm.generateHostDevicesPatch(vmObj)
 		if err != nil {
 			return patches, fmt.Errorf("error generating hostdevices patch for vm %s/%s: %w", vmObj.Namespace, vmObj.Name, err)
 		}
 		patches = append(patches, hostPatches...)
+		for _, dev := range addedDevices {
+			addedHostDevices = append(addedHostDevices, kubevirtv1.HostDevice{
+				Name:       dev.Name,
+				DeviceName: dev.Status.ResourceName,
+			})
+		}
 	}
 
 	// if any GPUs exist in the updated vm, we try and convert them to host devices
@@ -108,10 +101,16 @@ func (vm *vmPCIMutator) Update(_ *types.Request, oldObj runtime.Object, newObj r
 			return patches, fmt.Errorf("error generating gpu conversion patch for vm %s/%s: %w", vmObj.Namespace, vmObj.Name, err)
 		}
 		patches = append(patches, gpuPatches...)
+		for _, vgpu := range vmObj.Spec.Template.Spec.Domain.Devices.GPUs {
+			addedHostDevices = append(addedHostDevices, kubevirtv1.HostDevice{
+				Name:       vgpu.Name,
+				DeviceName: vgpu.DeviceName,
+			})
+		}
 	}
 
-	// Reconcile deviceAllocationDetails annotation against the updated spec when VM is stopped.
-	annotationPatches, err := vm.reconcileDeviceAllocationAnnotation(vmObj)
+	// Reconcile deviceAllocationDetails annotation against the updated spec (plus any added host devices) when VM is stopped.
+	annotationPatches, err := vm.reconcileDeviceAllocationAnnotation(vmObj, addedHostDevices...)
 	if err != nil {
 		return patches, fmt.Errorf("error reconciling device allocation annotation for vm %s/%s: %w", vmObj.Namespace, vmObj.Name, err)
 	}
@@ -121,11 +120,10 @@ func (vm *vmPCIMutator) Update(_ *types.Request, oldObj runtime.Object, newObj r
 }
 
 // generatePatch is a common method used by create and update calls to generate a patch operation for VM
-func (vm *vmPCIMutator) generateHostDevicesPatch(vmObj *kubevirtv1.VirtualMachine) (types.PatchOps, error) {
+func (vm *vmPCIMutator) generateHostDevicesPatch(vmObj *kubevirtv1.VirtualMachine) (types.PatchOps, []*devicesv1beta1.PCIDevice, error) {
 	pciDevicesInVM := make([]string, 0, len(vmObj.Spec.Template.Spec.Domain.Devices.HostDevices))
-	var possiblePCIDeviceRequirement []pciDeviceWithOwners
+	var possiblePCIDeviceRequirement []*devicesv1beta1.PCIDevice
 	for _, v := range vmObj.Spec.Template.Spec.Domain.Devices.HostDevices {
-		// ui sends name to be same as the pcidevice claim name, which in turn matches pcidevice
 		// lookup is needed to query iommu group for said device
 		pciDeviceObj, err := vm.deviceCache.Get(v.Name)
 		if err != nil {
@@ -135,54 +133,39 @@ func (vm *vmPCIMutator) generateHostDevicesPatch(vmObj *kubevirtv1.VirtualMachin
 				// the HostDevices could be other types than PCI devices, try as more as possible
 				continue
 			}
-			return nil, fmt.Errorf("error looking up pcidevice %s from cache: %v", v.Name, err)
+			return nil, nil, fmt.Errorf("error looking up pcidevice %s from cache: %v", v.Name, err)
 		}
 
-		pciDeviceClaimObj, err := vm.pciClaimCache.Get(v.Name)
-		if err != nil {
-			// Refer test case vm-without-iommu-devices
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return nil, fmt.Errorf("error looking up pcidevice %s from cache: %v", v.Name, err)
+		if pciDeviceObj.Status.IOMMUGroup == "" {
+			// device has no IOMMU group, cannot have IOMMU siblings
+			continue
 		}
 
 		pciDevices, err := vm.deviceCache.GetByIndex(IommuGroupByNode, fmt.Sprintf("%s-%s", pciDeviceObj.Status.NodeName, pciDeviceObj.Status.IOMMUGroup))
 		if err != nil {
 			logrus.Errorf("error looking up pcidevices for vm %s: %v", v.Name, err)
-			return nil, fmt.Errorf("error lookup up pcidevices: %v", err)
+			return nil, nil, fmt.Errorf("error lookup up pcidevices: %v", err)
 		}
 		pciDevicesInVM = append(pciDevicesInVM, v.Name)
-		for _, v := range pciDevices {
-			possiblePCIDeviceRequirement = append(possiblePCIDeviceRequirement, pciDeviceWithOwners{
-				device: v,
-				owner:  pciDeviceClaimObj.Spec.UserName,
-			})
-		}
-
+		possiblePCIDeviceRequirement = append(possiblePCIDeviceRequirement, pciDevices...)
 	}
 
 	devicesNeeded := identifyAdditionalPCIDevices(pciDevicesInVM, possiblePCIDeviceRequirement)
 	if len(devicesNeeded) == 0 {
-		return nil, nil // no further action needed as all devices are already present
+		return nil, nil, nil // no further action needed as all devices are already present
 	}
 
-	for _, v := range devicesNeeded {
-		if err := vm.findAndCreateClaim(v.device, v.owner); err != nil {
-			return nil, fmt.Errorf("error during findAndCreateClaim: %v", err)
-		}
-	}
 	patch, err := generatePatchFromDevices(devicesNeeded)
-	return patch, err
+	return patch, devicesNeeded, err
 }
 
 // generate patch for host devices in VM spec
-func generatePatchFromDevices(devicesNeeded []pciDeviceWithOwners) (types.PatchOps, error) {
+func generatePatchFromDevices(devicesNeeded []*devicesv1beta1.PCIDevice) (types.PatchOps, error) {
 	var patchOps types.PatchOps
 	for _, dev := range devicesNeeded {
-		devPatch, err := generateDevicePatch(dev.device.Name, dev.device.Status.ResourceName)
+		devPatch, err := generateDevicePatch(dev.Name, dev.Status.ResourceName)
 		if err != nil {
-			return nil, fmt.Errorf("error generating patch for device %s: %v", dev.device.Name, err)
+			return nil, fmt.Errorf("error generating patch for device %s: %v", dev.Name, err)
 		}
 		patchOps = append(patchOps, devPatch...)
 	}
@@ -205,50 +188,14 @@ func generateDevicePatch(name, resourceName string) (types.PatchOps, error) {
 	return patchOps, nil
 }
 
-func identifyAdditionalPCIDevices(pciDevicesInVM []string, possiblePCIDeviceRequirement []pciDeviceWithOwners) []pciDeviceWithOwners {
-	var additionalDevicesNeeded []pciDeviceWithOwners
+func identifyAdditionalPCIDevices(pciDevicesInVM []string, possiblePCIDeviceRequirement []*devicesv1beta1.PCIDevice) []*devicesv1beta1.PCIDevice {
+	var additionalDevicesNeeded []*devicesv1beta1.PCIDevice
 	for _, v := range possiblePCIDeviceRequirement {
-		if !additionalDeviceAlreadyExists(pciDevicesInVM, v.device.Name) {
+		if !additionalDeviceAlreadyExists(pciDevicesInVM, v.Name) {
 			additionalDevicesNeeded = append(additionalDevicesNeeded, v)
 		}
 	}
 	return additionalDevicesNeeded
-}
-
-func (vm *vmPCIMutator) findAndCreateClaim(dev *devicesv1beta1.PCIDevice, owner string) error {
-	_, err := vm.pciClaimCache.Get(dev.Name)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			newClaim := generatePCIDeviceClaim(dev, owner)
-			_, createErr := vm.pciClaimClient.Create(newClaim)
-			return createErr
-		}
-		return err
-	}
-
-	// claim exists
-	return nil
-}
-
-func generatePCIDeviceClaim(dev *devicesv1beta1.PCIDevice, owner string) *devicesv1beta1.PCIDeviceClaim {
-	return &devicesv1beta1.PCIDeviceClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: dev.Name,
-			OwnerReferences: []metav1.OwnerReference{
-				{
-					APIVersion: dev.APIVersion,
-					Kind:       dev.Kind,
-					Name:       dev.Name,
-					UID:        dev.UID,
-				},
-			},
-		},
-		Spec: devicesv1beta1.PCIDeviceClaimSpec{
-			NodeName: dev.Status.NodeName,
-			Address:  dev.Status.Address,
-			UserName: owner,
-		},
-	}
 }
 
 func additionalDeviceAlreadyExists(devList []string, dev string) bool {
@@ -262,9 +209,9 @@ func additionalDeviceAlreadyExists(devList []string, dev string) bool {
 }
 
 // reconcileDeviceAllocationAnnotation syncs the harvesterhci.io/deviceAllocationDetails annotation
-// with the current spec when the VM is stopped (no VMI exists). If the VM is still running, we skip
-// to avoid conflicting with the controller that manages the annotation during runtime.
-func (vm *vmPCIMutator) reconcileDeviceAllocationAnnotation(vmObj *kubevirtv1.VirtualMachine) (types.PatchOps, error) {
+// with the current spec and any newly patched host devices when the VM is stopped (runStrategy == Halted).
+// If the VM is still running, we skip to avoid conflicting with the controller that manages the annotation during runtime.
+func (vm *vmPCIMutator) reconcileDeviceAllocationAnnotation(vmObj *kubevirtv1.VirtualMachine, additionalHostDevices ...kubevirtv1.HostDevice) (types.PatchOps, error) {
 	if vmObj.Annotations == nil {
 		return nil, nil
 	}
@@ -274,19 +221,32 @@ func (vm *vmPCIMutator) reconcileDeviceAllocationAnnotation(vmObj *kubevirtv1.Vi
 		return nil, nil
 	}
 
-	// If a VMI exists for this VM, it is still running — skip.
-	_, err := vm.vmiCache.Get(vmObj.Namespace, vmObj.Name)
-	if err == nil {
-		return nil, nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("error looking up VMI for vm %s/%s: %v", vmObj.Namespace, vmObj.Name, err)
+	runStrategy, err := vmObj.RunStrategy()
+	if err != nil {
+		return nil, fmt.Errorf("error determining runstrategy for vm %s/%s: %w", vmObj.Namespace, vmObj.Name, err)
 	}
 
-	// VM is stopped — rebuild the annotation from the current spec.
+	// If the VM is running or starting up, skip.
+	if runStrategy != kubevirtv1.RunStrategyHalted {
+		return nil, nil
+	}
+
+	// VM is stopped — rebuild the annotation from the current spec plus any patched additions.
 	newHostDevices := make(map[string][]string)
+	addDevice := func(deviceName, name string) {
+		for _, existing := range newHostDevices[deviceName] {
+			if existing == name {
+				return
+			}
+		}
+		newHostDevices[deviceName] = append(newHostDevices[deviceName], name)
+	}
+
 	for _, hd := range vmObj.Spec.Template.Spec.Domain.Devices.HostDevices {
-		newHostDevices[hd.DeviceName] = append(newHostDevices[hd.DeviceName], hd.Name)
+		addDevice(hd.DeviceName, hd.Name)
+	}
+	for _, hd := range additionalHostDevices {
+		addDevice(hd.DeviceName, hd.Name)
 	}
 
 	newDetails := &devicesv1beta1.AllocationDetails{}
