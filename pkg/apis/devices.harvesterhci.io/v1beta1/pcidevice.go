@@ -136,8 +136,11 @@ func (status *PCIDeviceStatus) Update(dev *pci.Device, hostname string, iommuGro
 		status.ResourceName = overrideResourceName
 	}
 	status.Description = description(dev)
-	group, ok := iommuGroups[dev.Address]
-	if ok {
+	// Clear the group when the device has none: group numbers can change across reboots, and on
+	// kernels that create groups at probe time a device without a driver has no group. A stale
+	// number can collide with the group of another device.
+	status.IOMMUGroup = ""
+	if group, ok := iommuGroups[dev.Address]; ok {
 		status.IOMMUGroup = strconv.Itoa(group)
 	}
 	status.KernelDriverInUse = dev.Driver
