@@ -477,7 +477,7 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 		return pdc, err
 	}
 	// driver the device uses before passthrough, recorded as KernelDriverToUnbind
-	driverBeforePassthrough := pd.Status.KernelDriverInUse
+	driverBeforePassthrough := driverBeforePassthroughOf(pd)
 
 	pd, err = h.refreshIOMMUGroup(pd, false)
 	if err != nil {
@@ -700,6 +700,19 @@ func (h *Handler) attemptToEnablePassthrough(pd *v1beta1.PCIDevice, pdc *v1beta1
 	pdc.Status.PassthroughEnabled = true
 	return pd, nil
 
+}
+
+// driverBeforePassthroughOf returns the driver the device used before passthrough.
+// A reconcile that retries after the device was already bound to vfio-pci sees
+// vfio-pci in the status, so fall back to the driver recorded at discovery.
+func driverBeforePassthroughOf(pd *v1beta1.PCIDevice) string {
+	driver := pd.Status.KernelDriverInUse
+	if driver == vfioPCIDriver {
+		if original := pd.Annotations[v1beta1.PciDeviceDriver]; original != "" && original != vfioPCIDriver {
+			return original
+		}
+	}
+	return driver
 }
 
 func (h *Handler) unbindOrphanedPCIDevices() error {
