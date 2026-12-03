@@ -278,9 +278,12 @@ func (h Handler) enablePassthrough(pd *v1beta1.PCIDevice) (*v1beta1.PCIDevice, e
 	}
 	pdCopy := pd.DeepCopy()
 	pdCopy.Status.KernelDriverInUse = vfioPCIDriver
-	// the IOMMU group may only exist, or may have a new number, once the device is bound
-	if group, err := iommu.GetGroupMap(pd.Status.Address); err == nil {
+	// the IOMMU group may only exist, or may have a new number, once the device is bound. If the
+	// lookup fails, reconcilePCIDeviceClaims refreshes the group on the next attempt.
+	if group, err := getGroupMap(pd.Status.Address); err == nil {
 		pdCopy.Status.IOMMUGroup = group
+	} else {
+		logrus.Warnf("error looking up the IOMMU group of %s after binding vfio-pci: %v", pd.Status.Address, err)
 	}
 	return h.pdClient.UpdateStatus(pdCopy)
 }
@@ -413,8 +416,11 @@ func (h *Handler) cleanupIndividualDeviceResourceName(pd *v1beta1.PCIDevice) err
 	return err
 }
 
+// getGroupMap looks up the IOMMU group of a PCI address. Unit tests replace it.
+var getGroupMap = iommu.GetGroupMap
+
 func checkGroupMap(pd *v1beta1.PCIDevice) error {
-	group, err := iommu.GetGroupMap(pd.Status.Address)
+	group, err := getGroupMap(pd.Status.Address)
 	if err != nil {
 		return err
 	}
@@ -423,6 +429,29 @@ func checkGroupMap(pd *v1beta1.PCIDevice) error {
 		return fmt.Errorf("group mismatch: sys %s pd %s", group, pd.Status.IOMMUGroup)
 	}
 	return nil
+}
+
+// refreshIOMMUGroup records the IOMMU group that the kernel reports for the device in the PCIDevice
+// status. Without overwrite, it only fills in an empty status group, for example when the group was
+// created by binding vfio-pci and an earlier lookup failed. A device without a group is left as is.
+func (h *Handler) refreshIOMMUGroup(pd *v1beta1.PCIDevice, overwrite bool) (*v1beta1.PCIDevice, error) {
+	if pd.Status.IOMMUGroup != "" && !overwrite {
+		return pd, nil
+	}
+	group, err := getGroupMap(pd.Status.Address)
+	if err != nil {
+		if errors.Is(err, iommu.ErrGroupNotFound) {
+			return pd, nil
+		}
+		return pd, err
+	}
+	if group == pd.Status.IOMMUGroup {
+		return pd, nil
+	}
+	logrus.Infof("recording IOMMU group %s for pcidevice %s (was %q)", group, pd.Name, pd.Status.IOMMUGroup)
+	pdCopy := pd.DeepCopy()
+	pdCopy.Status.IOMMUGroup = group
+	return h.pdClient.UpdateStatus(pdCopy)
 }
 
 func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCIDeviceClaim, error) {
@@ -445,6 +474,13 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 	// Get the PCIDevice object for the PCIDeviceClaim
 	pd, err := h.getPCIDeviceForClaim(pdc)
 	if pd == nil {
+		return pdc, err
+	}
+	// driver the device uses before passthrough, recorded as KernelDriverToUnbind
+	driverBeforePassthrough := pd.Status.KernelDriverInUse
+
+	pd, err = h.refreshIOMMUGroup(pd, false)
+	if err != nil {
 		return pdc, err
 	}
 
@@ -487,6 +523,11 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 			return pdc, err
 		}
 		if groupErr != nil {
+			// the group was missing before the bind, so record whatever group the bind created
+			pd, err = h.refreshIOMMUGroup(pd, true)
+			if err != nil {
+				return pdc, err
+			}
 			if err := checkGroupMap(pd); err != nil {
 				return pdc, err
 			}
@@ -524,7 +565,7 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 
 	if !pdcCopy.Status.PassthroughEnabled {
 		pdcCopy.Status.PassthroughEnabled = true
-		pdcCopy.Status.KernelDriverToUnbind = pd.Status.KernelDriverInUse
+		pdcCopy.Status.KernelDriverToUnbind = driverBeforePassthrough
 		return h.pdcClient.UpdateStatus(pdcCopy)
 	}
 
@@ -675,9 +716,21 @@ func (h *Handler) unbindOrphanedPCIDevices() error {
 		return err
 	}
 	for _, pd := range orphanedPCIDevices.Items {
-		if err := unbindDeviceFromDriver(pd.Status.Address, vfioPCIDriver); err != nil {
+		if err := unbindOrphanedPCIDevice(pd.Status.Address); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// unbindOrphanedPCIDevice unbinds an unclaimed device from vfio-pci and clears the driver_override
+// set by bindDeviceToVFIOPCIDriver, so that its native driver can bind it again.
+func unbindOrphanedPCIDevice(addr string) error {
+	if err := unbindDeviceFromDriver(addr, vfioPCIDriver); err != nil {
+		return err
+	}
+	if err := clearDriverOverride(addr); err != nil {
+		return fmt.Errorf("failed clearing driver_override of %s: %w", addr, err)
 	}
 	return nil
 }
