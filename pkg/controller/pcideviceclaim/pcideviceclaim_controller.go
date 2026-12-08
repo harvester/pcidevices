@@ -444,7 +444,8 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 	// Enable PCI Passthrough on the device by binding it to vfio-pci driver
 	// for certain devices like nvidia vGPUs on kernel 6.8+ the vGPU is passed
 	// through as a normal PCIdevice but we need to skip binding to vfio driver
-	if !skipDeviceBindingOp(pdc) {
+	isVGPU := skipDeviceBindingOp(pdc)
+	if !isVGPU {
 		err = h.attemptToEnablePassthrough(pd, pdc)
 		if err != nil {
 			return pdc, err
@@ -467,7 +468,7 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 	)
 	if dp == nil {
 		pds := []*v1beta1.PCIDevice{pd}
-		dp, err = h.createDevicePlugin(pds, pdc, resourceName)
+		dp, err = h.createDevicePlugin(pds, pdc, resourceName, isVGPU)
 		if err != nil {
 			return pdc, err
 		}
@@ -475,7 +476,7 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 		h.devicePlugins[resourceName] = dp
 	} else {
 		// Add the Device to the DevicePlugin
-		if err := dp.AddDevice(pd, pdc); err != nil {
+		if err := dp.AddDevice(pd, pdc, isVGPU); err != nil {
 			return pdc, err
 		}
 	}
@@ -493,8 +494,9 @@ func (h *Handler) createDevicePlugin(
 	pds []*v1beta1.PCIDevice,
 	pdc *v1beta1.PCIDeviceClaim,
 	resourceName string,
+	isVGPU bool,
 ) (*deviceplugins.PCIDevicePlugin, error) {
-	dp := deviceplugins.Create(h.ctx, resourceName, pdc.Spec.Address, pds)
+	dp := deviceplugins.Create(h.ctx, resourceName, pdc.Spec.Address, pds, isVGPU)
 	// Start the DevicePlugin
 	if pdc.Status.PassthroughEnabled && !dp.Started() {
 		err := h.startDevicePlugin(dp)
