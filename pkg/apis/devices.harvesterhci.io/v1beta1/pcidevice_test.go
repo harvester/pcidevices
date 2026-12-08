@@ -257,3 +257,22 @@ func Test_trimResourceName(t *testing.T) {
 		assert.Equal(tt.want, resourceName, fmt.Sprintf("expected resourceName did not match specified for case: %s", tt.name))
 	}
 }
+
+func TestPCIDeviceStatusUpdateIOMMUGroup(t *testing.T) {
+	assert := require.New(t)
+	dev := &pci.Device{
+		Address:  "0000:01:00.0",
+		Vendor:   &pcidb.Vendor{ID: "10de", Name: "NVIDIA Corporation"},
+		Product:  &pcidb.Product{ID: "25b6", Name: "GA107GL [A2 / A16]"},
+		Class:    &pcidb.Class{ID: "03", Name: "Display controller"},
+		Subclass: &pcidb.Subclass{ID: "02", Name: "3D controller"},
+	}
+
+	status := PCIDeviceStatus{}
+	status.Update(dev, "node1", map[string]int{"0000:01:00.0": 45}, "")
+	assert.Equal("45", status.IOMMUGroup)
+
+	// after a reboot the device has no group until a driver probes it: the old number must not stay
+	status.Update(dev, "node1", map[string]int{"0001:01:00.3": 45}, "")
+	assert.Equal("", status.IOMMUGroup)
+}
