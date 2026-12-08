@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	harvfake "github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
 	"github.com/rancher/wrangler/v3/pkg/patch"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -244,16 +243,12 @@ func Test_VMWithNoDevices(t *testing.T) {
 	assert := require.New(t)
 	fakeClient := fake.NewSimpleClientset(node1dev1, node1dev2, node1dev3, node2dev1, node1dev1Claim)
 	pciDeviceCache := fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices)
-	pciClaimClient := fakeclients.PCIDeviceClaimsClient(fakeClient.DevicesV1beta1().PCIDeviceClaims)
-	pciClaimCache := fakeclients.PCIDeviceClaimsCache(fakeClient.DevicesV1beta1().PCIDeviceClaims)
 
 	vmPCIMutator := &vmPCIMutator{
-		deviceCache:    pciDeviceCache,
-		pciClaimCache:  pciClaimCache,
-		pciClaimClient: pciClaimClient,
+		deviceCache: pciDeviceCache,
 	}
 
-	patchOps, err := vmPCIMutator.generateHostDevicesPatch(vmWithoutDevice)
+	patchOps, _, err := vmPCIMutator.generateHostDevicesPatch(vmWithoutDevice)
 	assert.NoError(err, "expect no error while creation of patch")
 	assert.Len(patchOps, 0, "expected no patch operation to be generated")
 }
@@ -262,16 +257,12 @@ func Test_VMWithoutIommuDevices(t *testing.T) {
 	assert := require.New(t)
 	fakeClient := fake.NewSimpleClientset(node1dev1, node1dev2, node1dev3, node2dev1, node1dev1Claim)
 	pciDeviceCache := fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices)
-	pciClaimClient := fakeclients.PCIDeviceClaimsClient(fakeClient.DevicesV1beta1().PCIDeviceClaims)
-	pciClaimCache := fakeclients.PCIDeviceClaimsCache(fakeClient.DevicesV1beta1().PCIDeviceClaims)
 
 	vmPCIMutator := &vmPCIMutator{
-		deviceCache:    pciDeviceCache,
-		pciClaimCache:  pciClaimCache,
-		pciClaimClient: pciClaimClient,
+		deviceCache: pciDeviceCache,
 	}
 
-	patchOps, err := vmPCIMutator.generateHostDevicesPatch(vmWithoutIommuDevice)
+	patchOps, _, err := vmPCIMutator.generateHostDevicesPatch(vmWithoutIommuDevice)
 	assert.NoError(err, "expect no error while creation of patch")
 	assert.Len(patchOps, 0, "expected no patch operation to be generated")
 }
@@ -280,37 +271,26 @@ func Test_VMWithIommuDevices(t *testing.T) {
 	assert := require.New(t)
 	fakeClient := fake.NewSimpleClientset(node1dev1, node1dev2, node1dev3, node2dev1, node1dev1Claim)
 	pciDeviceCache := fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices)
-	pciClaimClient := fakeclients.PCIDeviceClaimsClient(fakeClient.DevicesV1beta1().PCIDeviceClaims)
-	pciClaimCache := fakeclients.PCIDeviceClaimsCache(fakeClient.DevicesV1beta1().PCIDeviceClaims)
 
 	vmPCIMutator := &vmPCIMutator{
-		deviceCache:    pciDeviceCache,
-		pciClaimCache:  pciClaimCache,
-		pciClaimClient: pciClaimClient,
+		deviceCache: pciDeviceCache,
 	}
 
-	patchOps, err := vmPCIMutator.generateHostDevicesPatch(vmWithIommuDevice)
+	patchOps, _, err := vmPCIMutator.generateHostDevicesPatch(vmWithIommuDevice)
 	assert.NoError(err, "expect no error while creation of patch")
 	assert.Len(patchOps, 1, "expected patch operation to be generated")
-	newPCIDeviceClaimObj, err := vmPCIMutator.pciClaimCache.Get(node1dev2.Name)
-	assert.NoError(err, "expect no error while looking up claim for node1dev2")
-	assert.Equal(node1dev1Claim.Spec.UserName, newPCIDeviceClaimObj.Spec.UserName, "expected username to be copied")
 }
 
 func Test_VMWithAllIommuDevices(t *testing.T) {
 	assert := require.New(t)
 	fakeClient := fake.NewSimpleClientset(node1dev1, node1dev2, node1dev3, node2dev1, node1dev1Claim, node1dev2Claim)
 	pciDeviceCache := fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices)
-	pciClaimClient := fakeclients.PCIDeviceClaimsClient(fakeClient.DevicesV1beta1().PCIDeviceClaims)
-	pciClaimCache := fakeclients.PCIDeviceClaimsCache(fakeClient.DevicesV1beta1().PCIDeviceClaims)
 
 	vmPCIMutator := &vmPCIMutator{
-		deviceCache:    pciDeviceCache,
-		pciClaimCache:  pciClaimCache,
-		pciClaimClient: pciClaimClient,
+		deviceCache: pciDeviceCache,
 	}
 
-	patchOps, err := vmPCIMutator.generateHostDevicesPatch(vmWithAllIommuDevice)
+	patchOps, _, err := vmPCIMutator.generateHostDevicesPatch(vmWithAllIommuDevice)
 	assert.NoError(err, "expect no error while creation of patch")
 	assert.Len(patchOps, 0, "expected no patch operation to be generated")
 }
@@ -319,16 +299,12 @@ func Test_VMWithoutValidDeviceName(t *testing.T) {
 	assert := require.New(t)
 	fakeClient := fake.NewSimpleClientset(node1dev1, node1dev2, node1dev3, node2dev1, node1dev1Claim)
 	pciDeviceCache := fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices)
-	pciClaimClient := fakeclients.PCIDeviceClaimsClient(fakeClient.DevicesV1beta1().PCIDeviceClaims)
-	pciClaimCache := fakeclients.PCIDeviceClaimsCache(fakeClient.DevicesV1beta1().PCIDeviceClaims)
 
 	vmPCIMutator := &vmPCIMutator{
-		deviceCache:    pciDeviceCache,
-		pciClaimCache:  pciClaimCache,
-		pciClaimClient: pciClaimClient,
+		deviceCache: pciDeviceCache,
 	}
 
-	patchOps, err := vmPCIMutator.generateHostDevicesPatch(vmWithoutValidDeviceName)
+	patchOps, _, err := vmPCIMutator.generateHostDevicesPatch(vmWithoutValidDeviceName)
 	assert.NoError(err, "expect no error while creation of patch")
 	assert.Len(patchOps, 0, "expected no patch operation to be generated")
 }
@@ -471,6 +447,7 @@ func Test_convertGPUsToHostDevices(t *testing.T) {
 func Test_ReconcileDeviceAllocationAnnotation_VMRunning(t *testing.T) {
 	assert := require.New(t)
 
+	runStrategyAlways := kubevirtv1.RunStrategyAlways
 	vmObj := &kubevirtv1.VirtualMachine{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-vm",
@@ -480,6 +457,7 @@ func Test_ReconcileDeviceAllocationAnnotation_VMRunning(t *testing.T) {
 			},
 		},
 		Spec: kubevirtv1.VirtualMachineSpec{
+			RunStrategy: &runStrategyAlways,
 			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
 				Spec: kubevirtv1.VirtualMachineInstanceSpec{
 					Domain: kubevirtv1.DomainSpec{
@@ -494,13 +472,7 @@ func Test_ReconcileDeviceAllocationAnnotation_VMRunning(t *testing.T) {
 		},
 	}
 
-	runningVMI := &kubevirtv1.VirtualMachineInstance{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-vm", Namespace: "default"},
-	}
-	harvClient := harvfake.NewSimpleClientset(runningVMI)
-	vmiCache := fakeclients.VirtualMachineInstanceCache(harvClient.KubevirtV1().VirtualMachineInstances)
-
-	mutator := &vmPCIMutator{vmiCache: vmiCache}
+	mutator := &vmPCIMutator{}
 	patchOps, err := mutator.reconcileDeviceAllocationAnnotation(vmObj)
 	assert.NoError(err)
 	assert.Len(patchOps, 0, "expected no patch when VM is running")
@@ -509,6 +481,7 @@ func Test_ReconcileDeviceAllocationAnnotation_VMRunning(t *testing.T) {
 func Test_ReconcileDeviceAllocationAnnotation_DeviceRemoved(t *testing.T) {
 	assert := require.New(t)
 
+	runStrategyHalted := kubevirtv1.RunStrategyHalted
 	vmObj := &kubevirtv1.VirtualMachine{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-vm",
@@ -518,6 +491,7 @@ func Test_ReconcileDeviceAllocationAnnotation_DeviceRemoved(t *testing.T) {
 			},
 		},
 		Spec: kubevirtv1.VirtualMachineSpec{
+			RunStrategy: &runStrategyHalted,
 			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
 				Spec: kubevirtv1.VirtualMachineInstanceSpec{
 					Domain: kubevirtv1.DomainSpec{
@@ -532,9 +506,7 @@ func Test_ReconcileDeviceAllocationAnnotation_DeviceRemoved(t *testing.T) {
 		},
 	}
 
-	harvClient := harvfake.NewSimpleClientset()
-	vmiCache := fakeclients.VirtualMachineInstanceCache(harvClient.KubevirtV1().VirtualMachineInstances)
-	mutator := &vmPCIMutator{vmiCache: vmiCache}
+	mutator := &vmPCIMutator{}
 	patchOps, err := mutator.reconcileDeviceAllocationAnnotation(vmObj)
 	assert.NoError(err)
 	assert.Len(patchOps, 1, "expected one patch op to update the annotation")
@@ -557,6 +529,7 @@ func Test_ReconcileDeviceAllocationAnnotation_DeviceRemoved(t *testing.T) {
 func Test_ReconcileDeviceAllocationAnnotation_DeviceAdded(t *testing.T) {
 	assert := require.New(t)
 
+	runStrategyHalted := kubevirtv1.RunStrategyHalted
 	vmObj := &kubevirtv1.VirtualMachine{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-vm",
@@ -566,6 +539,7 @@ func Test_ReconcileDeviceAllocationAnnotation_DeviceAdded(t *testing.T) {
 			},
 		},
 		Spec: kubevirtv1.VirtualMachineSpec{
+			RunStrategy: &runStrategyHalted,
 			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
 				Spec: kubevirtv1.VirtualMachineInstanceSpec{
 					Domain: kubevirtv1.DomainSpec{
@@ -581,9 +555,7 @@ func Test_ReconcileDeviceAllocationAnnotation_DeviceAdded(t *testing.T) {
 		},
 	}
 
-	harvClient := harvfake.NewSimpleClientset()
-	vmiCache := fakeclients.VirtualMachineInstanceCache(harvClient.KubevirtV1().VirtualMachineInstances)
-	mutator := &vmPCIMutator{vmiCache: vmiCache}
+	mutator := &vmPCIMutator{}
 	patchOps, err := mutator.reconcileDeviceAllocationAnnotation(vmObj)
 	assert.NoError(err)
 	assert.Len(patchOps, 1, "expected one patch op to update the annotation")
@@ -606,6 +578,7 @@ func Test_ReconcileDeviceAllocationAnnotation_DeviceAdded(t *testing.T) {
 func Test_ReconcileDeviceAllocationAnnotation_AllDevicesRemoved(t *testing.T) {
 	assert := require.New(t)
 
+	runStrategyHalted := kubevirtv1.RunStrategyHalted
 	vmObj := &kubevirtv1.VirtualMachine{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-vm",
@@ -615,6 +588,7 @@ func Test_ReconcileDeviceAllocationAnnotation_AllDevicesRemoved(t *testing.T) {
 			},
 		},
 		Spec: kubevirtv1.VirtualMachineSpec{
+			RunStrategy: &runStrategyHalted,
 			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
 				Spec: kubevirtv1.VirtualMachineInstanceSpec{
 					Domain: kubevirtv1.DomainSpec{
@@ -627,9 +601,7 @@ func Test_ReconcileDeviceAllocationAnnotation_AllDevicesRemoved(t *testing.T) {
 		},
 	}
 
-	harvClient := harvfake.NewSimpleClientset()
-	vmiCache := fakeclients.VirtualMachineInstanceCache(harvClient.KubevirtV1().VirtualMachineInstances)
-	mutator := &vmPCIMutator{vmiCache: vmiCache}
+	mutator := &vmPCIMutator{}
 	patchOps, err := mutator.reconcileDeviceAllocationAnnotation(vmObj)
 	assert.NoError(err)
 	assert.Len(patchOps, 1, "expected one patch op to remove the annotation")
@@ -646,26 +618,52 @@ func Test_ReconcileDeviceAllocationAnnotation_AllDevicesRemoved(t *testing.T) {
 	assert.False(exists, "expected annotation to be removed")
 }
 
+func Test_ReconcileDeviceAllocationAnnotation_RunningFalse(t *testing.T) {
+	assert := require.New(t)
+
+	runningFalse := false
+	vmObj := &kubevirtv1.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-vm",
+			Namespace: "default",
+			Annotations: map[string]string{
+				devicesv1beta1.DeviceAllocationKey: `{"hostdevices":{"intel.com/dev":["hp-node1-dev1","hp-node1-dev2"]}}`,
+			},
+		},
+		Spec: kubevirtv1.VirtualMachineSpec{
+			Running: &runningFalse,
+			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+				Spec: kubevirtv1.VirtualMachineInstanceSpec{
+					Domain: kubevirtv1.DomainSpec{
+						Devices: kubevirtv1.Devices{
+							HostDevices: []kubevirtv1.HostDevice{
+								{Name: "hp-node1-dev1", DeviceName: "intel.com/dev"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	mutator := &vmPCIMutator{}
+	patchOps, err := mutator.reconcileDeviceAllocationAnnotation(vmObj)
+	assert.NoError(err)
+	assert.Len(patchOps, 1, "expected one patch op to update the annotation when running is false")
+}
+
 func Test_VMCreate_HostDevices(t *testing.T) {
 	assert := require.New(t)
 	fakeClient := fake.NewSimpleClientset(node1dev1, node1dev2, node1dev3, node2dev1, node1dev1Claim)
 	pciDeviceCache := fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices)
-	pciClaimClient := fakeclients.PCIDeviceClaimsClient(fakeClient.DevicesV1beta1().PCIDeviceClaims)
-	pciClaimCache := fakeclients.PCIDeviceClaimsCache(fakeClient.DevicesV1beta1().PCIDeviceClaims)
-
-	harvClient := harvfake.NewSimpleClientset()
-	vmiCache := fakeclients.VirtualMachineInstanceCache(harvClient.KubevirtV1().VirtualMachineInstances)
 
 	vmPCIMutator := &vmPCIMutator{
-		deviceCache:    pciDeviceCache,
-		pciClaimCache:  pciClaimCache,
-		pciClaimClient: pciClaimClient,
-		vmiCache:       vmiCache,
+		deviceCache: pciDeviceCache,
 	}
 
 	// VM being created with node1dev1 in HostDevices
 	// Since node1dev2 shares IOMMU group 89 with node1dev1,
-	// the mutator should automatically discover and patch/claim node1dev2 as well.
+	// the mutator should automatically discover and patch node1dev2 as well.
 	newVM := &kubevirtv1.VirtualMachine{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-create-vm",
@@ -692,28 +690,16 @@ func Test_VMCreate_HostDevices(t *testing.T) {
 	patchOps, err := vmPCIMutator.Create(nil, newVM)
 	assert.NoError(err, "expect no error during create mutation")
 	assert.NotEmpty(patchOps, "expected patch operations to be generated for IOMMU group devices")
-
-	// Verify that the peer device (node1dev2) claim was automatically created
-	createdClaim, err := vmPCIMutator.pciClaimCache.Get(node1dev2.Name)
-	assert.NoError(err, "expect no error looking up the automatically created claim for node1dev2")
-	assert.Equal(node1dev1Claim.Spec.UserName, createdClaim.Spec.UserName, "expected claim username to match owner")
+	assert.Contains(patchOps[0], node1dev2.Name, "expected patch to include sibling IOMMU device")
 }
 
 func Test_VMUpdate_HostDevices(t *testing.T) {
 	assert := require.New(t)
 	fakeClient := fake.NewSimpleClientset(node1dev1, node1dev2, node1dev3, node2dev1, node1dev1Claim)
 	pciDeviceCache := fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices)
-	pciClaimClient := fakeclients.PCIDeviceClaimsClient(fakeClient.DevicesV1beta1().PCIDeviceClaims)
-	pciClaimCache := fakeclients.PCIDeviceClaimsCache(fakeClient.DevicesV1beta1().PCIDeviceClaims)
-
-	harvClient := harvfake.NewSimpleClientset()
-	vmiCache := fakeclients.VirtualMachineInstanceCache(harvClient.KubevirtV1().VirtualMachineInstances)
 
 	vmPCIMutator := &vmPCIMutator{
-		deviceCache:    pciDeviceCache,
-		pciClaimCache:  pciClaimCache,
-		pciClaimClient: pciClaimClient,
-		vmiCache:       vmiCache,
+		deviceCache: pciDeviceCache,
 	}
 
 	// Old VM without the device in spec
@@ -770,18 +756,114 @@ func Test_VMUpdate_HostDevices(t *testing.T) {
 	assert.Empty(patchOpsNoChange, "expected no patches when host devices are unchanged")
 }
 
+func Test_VMUpdate_HaltedVM_ReconcilesAnnotationWithPatchedIOMMUDevices(t *testing.T) {
+	assert := require.New(t)
+
+	fakeClient := fake.NewSimpleClientset(node1dev1, node1dev2, node1dev1Claim)
+	pciDeviceCache := fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices)
+
+	vmPCIMutator := &vmPCIMutator{
+		deviceCache: pciDeviceCache,
+	}
+
+	runStrategyHalted := kubevirtv1.RunStrategyHalted
+	oldVM := &kubevirtv1.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-vm",
+			Namespace: "default",
+			Annotations: map[string]string{
+				devicesv1beta1.DeviceAllocationKey: `{"hostdevices":{"intel.com/dev":["old-dev"]}}`,
+			},
+		},
+		Spec: kubevirtv1.VirtualMachineSpec{
+			RunStrategy: &runStrategyHalted,
+			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+				Spec: kubevirtv1.VirtualMachineInstanceSpec{
+					Domain: kubevirtv1.DomainSpec{
+						Devices: kubevirtv1.Devices{
+							HostDevices: []kubevirtv1.HostDevice{},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// Incoming VM lists only node1dev1.
+	// But node1dev2 shares IOMMU group 89 with node1dev1!
+	newVM := &kubevirtv1.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-vm",
+			Namespace: "default",
+			Annotations: map[string]string{
+				devicesv1beta1.DeviceAllocationKey: `{"hostdevices":{"intel.com/dev":["old-dev"]}}`,
+			},
+		},
+		Spec: kubevirtv1.VirtualMachineSpec{
+			RunStrategy: &runStrategyHalted,
+			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+				Spec: kubevirtv1.VirtualMachineInstanceSpec{
+					Domain: kubevirtv1.DomainSpec{
+						Devices: kubevirtv1.Devices{
+							HostDevices: []kubevirtv1.HostDevice{
+								{
+									Name:       node1dev1.Name,
+									DeviceName: node1dev1.Status.ResourceName,
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	patchOps, err := vmPCIMutator.Update(nil, oldVM, newVM)
+	assert.NoError(err)
+	assert.NotEmpty(patchOps)
+
+	// Apply patches to verify the updated annotation contains BOTH node1dev1 and node1dev2
+	vmBytes, err := json.Marshal(newVM)
+	assert.NoError(err)
+	patchData := fmt.Sprintf("[%s]", strings.Join(patchOps, ","))
+	patchedBytes, err := patch.Apply(vmBytes, []byte(patchData))
+	assert.NoError(err)
+	patchedVM := &kubevirtv1.VirtualMachine{}
+	err = json.Unmarshal(patchedBytes, patchedVM)
+	assert.NoError(err)
+
+	var details devicesv1beta1.AllocationDetails
+	err = json.Unmarshal([]byte(patchedVM.Annotations[devicesv1beta1.DeviceAllocationKey]), &details)
+	assert.NoError(err)
+	assert.Contains(details.HostDevices[node1dev1.Status.ResourceName], node1dev1.Name, "expected incoming device in annotation")
+	assert.Contains(details.HostDevices[node1dev2.Status.ResourceName], node1dev2.Name, "expected patched IOMMU sibling device in annotation")
+}
+
+func Test_VMWithIommuDevices_UnclaimedDevice_InjectsSibling(t *testing.T) {
+	assert := require.New(t)
+	// Notice: node1dev1Claim is NOT passed! node1dev1 is completely unclaimed
+	fakeClient := fake.NewSimpleClientset(node1dev1, node1dev2)
+	pciDeviceCache := fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices)
+
+	vmPCIMutator := &vmPCIMutator{
+		deviceCache: pciDeviceCache,
+	}
+
+	// VM references unclaimed node1dev1
+	patchOps, _, err := vmPCIMutator.generateHostDevicesPatch(vmWithIommuDevice)
+	assert.NoError(err, "expect no error when generating patch for unclaimed device")
+	assert.Len(patchOps, 1, "expected patch operation to inject sibling device even if parent is unclaimed")
+	assert.Contains(patchOps[0], node1dev2.Name, "expected sibling device node1dev2 to be in patch")
+}
+
 func Test_VMWithMixedUSBAndPCIDevices(t *testing.T) {
 	assert := require.New(t)
 
 	fakeClient := fake.NewSimpleClientset(node1dev1, node1dev2, node1dev1Claim)
 	pciDeviceCache := fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices)
-	pciClaimClient := fakeclients.PCIDeviceClaimsClient(fakeClient.DevicesV1beta1().PCIDeviceClaims)
-	pciClaimCache := fakeclients.PCIDeviceClaimsCache(fakeClient.DevicesV1beta1().PCIDeviceClaims)
 
 	vmPCIMutator := &vmPCIMutator{
-		deviceCache:    pciDeviceCache,
-		pciClaimCache:  pciClaimCache,
-		pciClaimClient: pciClaimClient,
+		deviceCache: pciDeviceCache,
 	}
 
 	vmWithMixedDevices := &kubevirtv1.VirtualMachine{
@@ -811,11 +893,8 @@ func Test_VMWithMixedUSBAndPCIDevices(t *testing.T) {
 		},
 	}
 
-	patchOps, err := vmPCIMutator.generateHostDevicesPatch(vmWithMixedDevices)
+	patchOps, _, err := vmPCIMutator.generateHostDevicesPatch(vmWithMixedDevices)
 	assert.NoError(err, "expect no error when processing mixed USB and PCI devices")
 	assert.Len(patchOps, 1, "expected patch operation to be generated for the valid PCI peer device")
-
-	newPCIDeviceClaimObj, err := vmPCIMutator.pciClaimCache.Get(node1dev2.Name)
-	assert.NoError(err, "expect no error while looking up claim for node1dev2")
-	assert.Equal(node1dev1Claim.Spec.UserName, newPCIDeviceClaimObj.Spec.UserName, "expected username to be copied")
 }
+

@@ -38,36 +38,227 @@ type Handler struct {
 	ctx            context.Context
 	vmCache        ctlkubevirtv1.VirtualMachineCache
 	vmClient       ctlkubevirtv1.VirtualMachineClient
+	vmController   ctlkubevirtv1.VirtualMachineController
 	vmi            ctlkubevirtv1.VirtualMachineInstanceController
 	pod            ctlcorev1.PodController
 	vgpuCache      ctldevicesv1beta1.VGPUDeviceCache
 	pciDeviceCache ctldevicesv1beta1.PCIDeviceCache
+	pciClaimClient ctldevicesv1beta1.PCIDeviceClaimClient
+	pciClaimCache  ctldevicesv1beta1.PCIDeviceClaimCache
 	config         *rest.Config
 	nodeName       string
 }
 
 func Register(ctx context.Context, management *config.FactoryManager) error {
-	vmCache := management.KubevirtFactory.Kubevirt().V1().VirtualMachine().Cache()
-	vmClient := management.KubevirtFactory.Kubevirt().V1().VirtualMachine()
+	vmController := management.KubevirtFactory.Kubevirt().V1().VirtualMachine()
+	vmCache := vmController.Cache()
+	vmClient := vmController
 	vmi := management.KubevirtFactory.Kubevirt().V1().VirtualMachineInstance()
 	pod := management.CoreFactory.Core().V1().Pod()
 	vgpuCache := management.DeviceFactory.Devices().V1beta1().VGPUDevice().Cache()
-	pciDeviceCache := management.DeviceFactory.Devices().V1beta1().PCIDevice().Cache()
+	pciDeviceController := management.DeviceFactory.Devices().V1beta1().PCIDevice()
+	pciDeviceCache := pciDeviceController.Cache()
+	pciClaimClient := management.DeviceFactory.Devices().V1beta1().PCIDeviceClaim()
+	pciClaimCache := pciClaimClient.Cache()
 	nodeName := os.Getenv(v1beta1.NodeEnvVarName)
 	h := Handler{
 		ctx:            ctx,
 		vmCache:        vmCache,
 		vmClient:       vmClient,
+		vmController:   vmController,
 		vmi:            vmi,
 		pod:            pod,
 		vgpuCache:      vgpuCache,
 		pciDeviceCache: pciDeviceCache,
+		pciClaimClient: pciClaimClient,
+		pciClaimCache:  pciClaimCache,
 		config:         management.Cfg,
 		nodeName:       nodeName,
 	}
+	vmController.OnChange(ctx, "vm-pci-claim-handler", h.OnVMChange)
+	pciDeviceController.OnChange(ctx, "pci-device-vm-enqueue", h.OnPCIDeviceChange)
 	vmi.OnChange(ctx, "virtual-machine-instance-handler", h.OnVMIChange)
 	vmi.OnRemove(ctx, "virtual-machine-deletion", h.OnVMIDeletion)
 	return nil
+}
+
+// OnVMChange reconciles required PCIDeviceClaims for host devices configured on a VirtualMachine.
+// This replaces synchronous claim creation from the admission webhook, preventing orphaned claims
+// when downstream webhooks reject VM creation.
+func (h *Handler) OnVMChange(_ string, vm *kubevirtv1.VirtualMachine) (*kubevirtv1.VirtualMachine, error) {
+	if vm == nil || vm.DeletionTimestamp != nil {
+		return vm, nil
+	}
+
+	if vm.Spec.Template == nil || len(vm.Spec.Template.Spec.Domain.Devices.HostDevices) == 0 {
+		return vm, nil
+	}
+
+	return vm, h.reconcilePCIDeviceClaims(vm)
+}
+
+// OnPCIDeviceChange enqueues VMs that reference this PCIDevice in their spec.
+// This ensures that if a VM was reconciled before the PCIDevice was discovered
+// and created, the VM is re-enqueued to claim the device once it appears.
+func (h *Handler) OnPCIDeviceChange(_ string, dev *v1beta1.PCIDevice) (*v1beta1.PCIDevice, error) {
+	if dev == nil || dev.DeletionTimestamp != nil || dev.Status.NodeName != h.nodeName {
+		return dev, nil
+	}
+
+	if h.vmController == nil {
+		return dev, nil
+	}
+
+	vms, err := h.vmCache.GetByIndex(v1beta1.VMByHostDeviceSpecName, dev.Name)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return dev, nil
+		}
+		return dev, fmt.Errorf("error looking up VMs by host device %s: %w", dev.Name, err)
+	}
+
+	for _, vm := range vms {
+		h.vmController.Enqueue(vm.Namespace, vm.Name)
+	}
+	return dev, nil
+}
+
+type claimedDeviceInfo struct {
+	device *v1beta1.PCIDevice
+	claim  *v1beta1.PCIDeviceClaim
+}
+
+func (h *Handler) reconcilePCIDeviceClaims(vm *kubevirtv1.VirtualMachine) error {
+	// 1. Identify all authorized claimed devices currently configured on this VM.
+	// For security, automatic claim creation is strictly restricted to verified IOMMU siblings
+	// of an already-claimed, authorized device. We never automatically claim unverified primary devices.
+	// Additionally, vGPU-managed devices are excluded as their specialized claims are handled by vgpu_controller.
+	var claimedDevices []claimedDeviceInfo
+	for _, hd := range vm.Spec.Template.Spec.Domain.Devices.HostDevices {
+		dev, err := h.pciDeviceCache.Get(hd.Name)
+		if err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			return fmt.Errorf("error looking up pcidevice %s from cache: %w", hd.Name, err)
+		}
+		if h.isVGPUDevice(dev) {
+			continue
+		}
+		claim, err := h.pciClaimCache.Get(hd.Name)
+		if err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			return fmt.Errorf("error looking up pcideviceclaim %s from cache: %w", hd.Name, err)
+		}
+		claimedDevices = append(claimedDevices, claimedDeviceInfo{device: dev, claim: claim})
+	}
+
+	if len(claimedDevices) == 0 {
+		return nil
+	}
+
+	// 2. For any unclaimed device on this node, only create a claim if it is a verified
+	// IOMMU sibling sharing the same node and non-empty IOMMU group with an authorized claimed device.
+	for _, hd := range vm.Spec.Template.Spec.Domain.Devices.HostDevices {
+		dev, err := h.pciDeviceCache.Get(hd.Name)
+		if err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			return fmt.Errorf("error looking up pcidevice %s from cache: %w", hd.Name, err)
+		}
+
+		// Only reconcile claims for devices physically located on this node
+		if dev.Status.NodeName != h.nodeName {
+			continue
+		}
+
+		// Exclude devices managed by a VGPUDevice: vGPU claims require specialized
+		// annotations (SkipVFIOBinding, override resource name, ownerReferences)
+		// and must be managed exclusively by the vgpu controller.
+		if h.isVGPUDevice(dev) {
+			continue
+		}
+
+		_, err = h.pciClaimCache.Get(dev.Name)
+		if err == nil {
+			// Already claimed
+			continue
+		}
+		if !k8serrors.IsNotFound(err) {
+			return fmt.Errorf("error looking up pcideviceclaim %s from cache: %w", dev.Name, err)
+		}
+
+		// Verify this unclaimed device is an IOMMU sibling of an authorized claimed device
+		authorizedParent := findAuthorizedSiblingClaim(dev, claimedDevices)
+		if authorizedParent == nil {
+			logrus.Debugf("skipping automatic claim for unverified device %s (not a sibling of any claimed device on vm %s/%s)", dev.Name, vm.Namespace, vm.Name)
+			continue
+		}
+
+		owner := authorizedParent.claim.Spec.UserName
+		disableResourcePooling := authorizedParent.claim.Spec.DisableResourcePooling
+		newClaim := generatePCIDeviceClaim(dev, owner, disableResourcePooling)
+		logrus.Infof("creating missing verified IOMMU sibling PCIDeviceClaim %s on node %s for vm %s/%s with owner %s", dev.Name, h.nodeName, vm.Namespace, vm.Name, owner)
+		if _, createErr := h.pciClaimClient.Create(newClaim); createErr != nil && !k8serrors.IsAlreadyExists(createErr) {
+			return fmt.Errorf("error creating pcideviceclaim %s: %w", dev.Name, createErr)
+		}
+	}
+	return nil
+}
+
+func (h *Handler) isVGPUDevice(dev *v1beta1.PCIDevice) bool {
+	if dev == nil {
+		return false
+	}
+	if dev.Labels != nil {
+		if _, ok := dev.Labels[v1beta1.ParentSRIOVGPUDeviceLabel]; ok {
+			return true
+		}
+	}
+	if h.vgpuCache != nil {
+		if _, err := h.vgpuCache.Get(dev.Name); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func findAuthorizedSiblingClaim(unclaimedDev *v1beta1.PCIDevice, claimedDevices []claimedDeviceInfo) *claimedDeviceInfo {
+	if unclaimedDev.Status.IOMMUGroup == "" {
+		return nil
+	}
+	for _, cd := range claimedDevices {
+		if cd.device.Status.NodeName == unclaimedDev.Status.NodeName &&
+			cd.device.Status.IOMMUGroup == unclaimedDev.Status.IOMMUGroup {
+			return &cd
+		}
+	}
+	return nil
+}
+
+func generatePCIDeviceClaim(dev *v1beta1.PCIDevice, owner string, disableResourcePooling bool) *v1beta1.PCIDeviceClaim {
+	return &v1beta1.PCIDeviceClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: dev.Name,
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: dev.APIVersion,
+					Kind:       dev.Kind,
+					Name:       dev.Name,
+					UID:        dev.UID,
+				},
+			},
+		},
+		Spec: v1beta1.PCIDeviceClaimSpec{
+			NodeName:               dev.Status.NodeName,
+			Address:                dev.Status.Address,
+			UserName:               owner,
+			DisableResourcePooling: disableResourcePooling,
+		},
+	}
 }
 
 // OnVMIChange attempts to reconcile devices allocated to launcher pod associated with a running VMI
