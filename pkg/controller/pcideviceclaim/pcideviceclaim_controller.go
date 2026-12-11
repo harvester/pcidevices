@@ -494,6 +494,16 @@ func (h *Handler) createDevicePlugin(
 	pdc *v1beta1.PCIDeviceClaim,
 	resourceName string,
 ) (*deviceplugins.PCIDevicePlugin, error) {
+	if pdc != nil && (skipDeviceBindingOp(pdc) || pdc.Labels[v1beta1.ParentSRIOVGPUDeviceLabel] != "") {
+		for _, pd := range pds {
+			if pd.Labels == nil {
+				pd.Labels = make(map[string]string)
+			}
+			if pd.Labels[v1beta1.ParentSRIOVGPUDeviceLabel] == "" {
+				pd.Labels[v1beta1.ParentSRIOVGPUDeviceLabel] = pdc.Labels[v1beta1.ParentSRIOVGPUDeviceLabel]
+			}
+		}
+	}
 	dp := deviceplugins.Create(h.ctx, resourceName, pdc.Spec.Address, pds)
 	// Start the DevicePlugin
 	if pdc.Status.PassthroughEnabled && !dp.Started() {
