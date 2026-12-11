@@ -1,20 +1,64 @@
-FROM registry.suse.com/bci/golang:1.26 AS builder
+# ---- base: dev tools & dependencies only (rebuilt only when tools or go.mod change) ----
+FROM registry.suse.com/bci/golang:1.26 AS base
 
+ARG TARGETARCH
 ARG MK_HOST_ARCH
-ENV ARCH=$MK_HOST_ARCH
+ENV ARCH=${TARGETARCH:-${MK_HOST_ARCH:-amd64}}
 ENV GOTOOLCHAIN=auto
+ENV GO111MODULE=on
 ARG CONTAINER_WORKDIR=/go/src/github.com/harvester/pcidevices
+ENV HOME=/go/src/github.com/harvester/pcidevices
 
+WORKDIR /go/src/github.com/harvester/pcidevices
+
+RUN go install golang.org/x/tools/cmd/goimports@v0.43.0
+RUN go install github.com/incu6us/goimports-reviser/v3@v3.10.0
+RUN curl -sSfL "https://github.com/mikefarah/yq/releases/download/v4.52.5/yq_linux_${ARCH}" -o /usr/bin/yq && \
+    chmod +x /usr/bin/yq
+RUN curl -sSfL "https://github.com/golangci/golangci-lint/releases/download/v2.12.2/golangci-lint-2.12.2-linux-${ARCH}.tar.gz" | \
+    tar -zxvf - --strip-components=1 -C /usr/local/bin golangci-lint-2.12.2-linux-${ARCH}/golangci-lint
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+
+# ---- build ----
+FROM base AS build
+ARG MK_REPO_ID
+
+COPY . .
+
+RUN --mount=type=cache,target=/go/src/github.com/harvester/pcidevices/.cache/go-build,id=pcidevices-go-build-${MK_REPO_ID} \
+    ./scripts/build
+
+FROM scratch AS build-output
+COPY --from=build /go/src/github.com/harvester/pcidevices/bin/ /bin/
+
+
+# ---- validate ----
+FROM base AS validate
+ARG MK_REPO_ID
+
+COPY . .
+
+RUN --mount=type=cache,target=/go/src/github.com/harvester/pcidevices/.cache/go-build,id=pcidevices-go-build-${MK_REPO_ID} \
+    ./scripts/validate
+
+
+# ---- test ----
+FROM base AS test
+
+## Note: The following heavy preparations (hardware repository, pciutils, umockdev,
+## and kubebuilder envtest) are installed before copying source code so that routine
+## code edits during local development do not invalidate package and envtest caches.
 RUN zypper addrepo  https://download.opensuse.org/repositories/hardware/16.0/hardware.repo && \
     zypper -n --gpg-auto-import-keys refresh && \
     zypper -n install bash git gcc docker vim less file curl wget ca-certificates pciutils umockdev awk jq docker-buildx && \
     zypper -n clean -a
 
-RUN go install golang.org/x/tools/cmd/goimports@v0.43.0
-RUN go install github.com/incu6us/goimports-reviser/v3@v3.10.0
-RUN go install github.com/mikefarah/yq/v4@v4.52.5
-## there is no tagging or release of file envtest-releases.yaml
-## so we are going to pin it to commit hash pointing to latest release v0.20.1
+## create stub libumockdev-preload.so.0 to prevent ld.so warning when umockdev-run executes
+RUN gcc -shared -o /usr/lib64/libumockdev-preload.so.0 -x c /dev/null
+
 RUN curl -sSfL -o /tmp/envtest.sha https://raw.githubusercontent.com/kubernetes-sigs/controller-tools/5d9089dd33ea98f4683d6ef25a0b1363faeb8494/envtest-releases.yaml
 RUN export K8S_VERSION=v1.34.0 && \
     export OS=$(go env GOOS) && \
@@ -31,50 +75,18 @@ RUN export K8S_VERSION=v1.34.0 && \
     mkdir /usr/local/kubebuilder && \
     tar -C /usr/local/kubebuilder --strip-components=1 -zvxf envtest-bins.tar.gz
 
-## install golangci
-RUN go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
-
-ENV GO111MODULE=on
-
 ENV KUBEBUILDER_ASSETS="/usr/local/kubebuilder/envtest"
-ENV HOME=/go/src/github.com/harvester/pcidevices
 
-# ---- base ----
-FROM builder AS base
-WORKDIR /go/src/github.com/harvester/pcidevices
-
-# to exclude some files, add them in .dockerignore
 COPY . .
 
-# ---- build ----
-FROM base AS build
-ARG MK_REPO_ID
-
-RUN --mount=type=cache,target=/go/pkg/mod,id=pcidevices-go-mod-${MK_REPO_ID} \
-    --mount=type=cache,target=/go/src/github.com/harvester/pcidevices/.cache/go-build,id=pcidevices-go-build-${MK_REPO_ID} \
-    ./scripts/build
-
-FROM scratch AS build-output
-COPY --from=build /go/src/github.com/harvester/pcidevices/bin/ /bin/
-
-
-# ---- validate ----
-FROM base AS validate
-ARG MK_REPO_ID
-
-RUN --mount=type=cache,target=/go/pkg/mod,id=pcidevices-go-mod-${MK_REPO_ID} \
-    --mount=type=cache,target=/go/src/github.com/harvester/pcidevices/.cache/go-build,id=pcidevices-go-build-${MK_REPO_ID} \
-    ./scripts/validate
-
-# ---- test ----
-FROM base AS test
 
 # ---- generate ----
 FROM base AS generate
 ARG MK_REPO_ID
 
-RUN --mount=type=cache,target=/go/pkg/mod,id=pcidevices-go-mod-${MK_REPO_ID} \
-    --mount=type=cache,target=/go/src/github.com/harvester/pcidevices/.cache/go-build,id=pcidevices-go-build-${MK_REPO_ID} \
+COPY . .
+
+RUN --mount=type=cache,target=/go/src/github.com/harvester/pcidevices/.cache/go-build,id=pcidevices-go-build-${MK_REPO_ID} \
     ./scripts/generate
 
 FROM scratch AS generate-template-output

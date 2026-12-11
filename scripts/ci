@@ -3,6 +3,16 @@ set -e
 
 cd $(dirname $0)
 
+# Note: This script is the default/fallback path for running CI sequentially locally.
+# In GitHub Actions (.github/workflows/template-build.yml), these stages (validate,
+# build/package, and test) are executed as separate, concurrent jobs in parallel.
+# In a monolithic sequential run, executing everything on a single runner took ~15-16
+# minutes because the hardware mock and integration test suite is time-intensive.
+# Running them in parallel provides fast feedback for linting/compilation and cuts total
+# CI duration in half.
+# If additional actions, checks, or stages are added to this script in the future,
+# remember to adjust the CI workflow as well to ensure they are covered in CI.
+
 ./validate
 ./build
 ./test
