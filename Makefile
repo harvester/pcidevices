@@ -36,6 +36,7 @@ MK_SYSTEM_ID := $(strip $(shell \
 MK_REPO_ID                := $(shell printf '%s' "$(ROOT)$(MK_SYSTEM_ID)" | sha256sum | cut -c1-8)
 MK_DOCKER_PROGRESS        ?= plain
 MK_DOCKER_PULL            ?= --pull
+MK_DOCKER_CACHE           ?=
 MK_TEST_INTEGRATION_IMAGE := pcidevices-test-integration:$(MK_REPO_ID)
 
 # Legacy dapper env variables
@@ -52,7 +53,7 @@ ARCH := $(MK_HOST_ARCH)
 export MK_HOST_ARCH
 export ARCH
 
-DOCKER_BUILD = docker build $(MK_DOCKER_PULL) \
+DOCKER_BUILD = docker buildx build $(MK_DOCKER_PULL) $(MK_DOCKER_CACHE) $(if $(filter test,$@),--load) \
 	--progress=$(MK_DOCKER_PROGRESS) \
 	--build-arg MK_REPO_ID \
 	--build-arg MK_HOST_ARCH \

@@ -15,11 +15,10 @@ env:
   dockerfile: "package/Dockerfile"
 
 jobs:
-  dapper-build:
+  validate:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
     steps:
       - name: Checkout code without refs
         if: ${{ inputs.refs == '' }}
@@ -31,14 +30,82 @@ jobs:
         with:
           ref: ${{ inputs.refs }}
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4
+
+      - name: Run validate
+        run: make validate
+
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code without refs
+        if: ${{ inputs.refs == '' }}
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Checkout code with refs
+        if: ${{ inputs.refs != '' }}
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ inputs.refs }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4
 
-      - name: Run dapper
-        run: make ci
+      - name: Run build and package
+        run: make package
+
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code without refs
+        if: ${{ inputs.refs == '' }}
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Checkout code with refs
+        if: ${{ inputs.refs != '' }}
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ inputs.refs }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4
+
+      - name: Run test
+        run: make test
+
+  dapper-build:
+    needs: [validate, build, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout code without refs
+        if: ${{ inputs.push == true && inputs.refs == '' }}
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Checkout code with refs
+        if: ${{ inputs.push == true && inputs.refs != '' }}
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ inputs.refs }}
+
+      - name: Set up QEMU
+        if: ${{ inputs.push == true }}
+        uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4
+
+      - name: Set up Docker Buildx
+        if: ${{ inputs.push == true }}
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4
+
+      - name: Package
+        if: ${{ inputs.push == true }}
+        run: make package
 
       - name: Build and publish ${{ env.imageName }} image
         if: ${{ inputs.push == true }}
@@ -47,3 +114,6 @@ jobs:
           release-tag-name: ${{ inputs.release-tag-name }}
           dockerfile: ${{ env.dockerfile }}
           image: ${{ env.imageName }}
+
+      - name: Completed
+        run: echo "All parallel CI checks (validate, build, test) succeeded!"
