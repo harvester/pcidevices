@@ -105,9 +105,18 @@ func (h *Handler) reconcileVGPUSetup(vGPUDevices []*v1beta1.VGPUDevice, baremeta
 		// if parentDevice is enabled, then skip deletion
 		// as controller will reconcile and re-configure vGPU when device parent SRIOVGPU device
 		// is reconfigured post reboot
-		if vGPUExists := containsVGPU(v, vGPUDevices); !parentDeviceEnabled && vGPUExists == nil {
-			if err := h.vGPUClient.Delete(v.Name, &metav1.DeleteOptions{}); err != nil {
-				return err
+		if vGPUExists := containsVGPU(v, vGPUDevices); vGPUExists == nil {
+			if !parentDeviceEnabled {
+				if err := h.vGPUClient.Delete(v.Name, &metav1.DeleteOptions{}); err != nil {
+					return err
+				}
+			} else if v.Status.VGPUStatus != v1beta1.VGPUDisabled || v.Status.UUID != "" {
+				vCopy := v.DeepCopy()
+				vCopy.Status.VGPUStatus = v1beta1.VGPUDisabled
+				vCopy.Status.UUID = ""
+				if _, err := h.vGPUClient.UpdateStatus(vCopy); err != nil {
+					return err
+				}
 			}
 		}
 	}

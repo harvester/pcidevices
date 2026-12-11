@@ -307,6 +307,70 @@ func Test_reconcileVGPUSetup(t *testing.T) {
 
 }
 
+func Test_reconcileVGPUSetup_ResetStatusOnReboot(t *testing.T) {
+	assert := require.New(t)
+
+	// Pre-reboot VGPUDevice in apiserver with configured status
+	staleVGPU := &v1beta1.VGPUDevice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fakeNode-000009004",
+			Labels: map[string]string{
+				v1beta1.NodeKeyName:               nodeName,
+				v1beta1.ParentSRIOVGPUDeviceLabel: "fakeNode-000009000",
+			},
+		},
+		Spec: v1beta1.VGPUDeviceSpec{
+			NodeName:               nodeName,
+			Address:                "0000:09:00.4",
+			ParentGPUDeviceAddress: "0000:09:00.0",
+			Enabled:                true,
+			VGPUTypeName:           "NVIDIA A2-8Q",
+		},
+		Status: v1beta1.VGPUDeviceStatus{
+			VGPUStatus: v1beta1.VGPUEnabled,
+			UUID:       "747",
+		},
+	}
+
+	// Parent SRIOVGPU device is enabled
+	parentGPU := &v1beta1.SRIOVGPUDevice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fakeNode-000009000",
+			Labels: map[string]string{
+				v1beta1.NodeKeyName: nodeName,
+			},
+		},
+		Spec: v1beta1.SRIOVGPUDeviceSpec{
+			NodeName: nodeName,
+			Address:  "0000:09:00.0",
+			Enabled:  true,
+		},
+	}
+
+	client := fake.NewSimpleClientset(staleVGPU, parentGPU)
+	h := &Handler{
+		nodeName:            nodeName,
+		sriovGPUCache:       fakeclients.SriovGPUDevicesCache(client.DevicesV1beta1().SRIOVGPUDevices),
+		vGPUCache:           fakeclients.VGPUDeviceCache(client.DevicesV1beta1().VGPUDevices),
+		vGPUClient:          fakeclients.VGPUDeviceClient(client.DevicesV1beta1().VGPUDevices),
+		pciDeviceClaimCache: fakeclients.PCIDeviceClaimsCache(client.DevicesV1beta1().PCIDeviceClaims),
+		pciDevice:           fakeclients.PCIDevicesClient(client.DevicesV1beta1().PCIDevices),
+		pciDeviceCache:      fakeclients.PCIDevicesCache(client.DevicesV1beta1().PCIDevices),
+	}
+
+	// On reboot, VFs do not exist in sysfs yet (vGPUDevices is empty)
+	err := h.reconcileVGPUSetup([]*v1beta1.VGPUDevice{}, false)
+	assert.NoError(err)
+
+	// VGPUDevice must NOT be deleted because parent GPU is enabled
+	obj, err := client.DevicesV1beta1().VGPUDevices().Get(context.TODO(), staleVGPU.Name, metav1.GetOptions{})
+	assert.NoError(err, "stale VGPUDevice should not be deleted when parent device is enabled")
+
+	// Status must be reset to VGPUDisabled with empty UUID
+	assert.Equal(v1beta1.VGPUDisabled, obj.Status.VGPUStatus, "expected VGPUStatus to be reset to VGPUDisabled")
+	assert.Empty(obj.Status.UUID, "expected UUID to be cleared")
+}
+
 func Test_splitArr(t *testing.T) {
 	arr := []string{"a", "b", "c", "d"}
 	find := "c"
