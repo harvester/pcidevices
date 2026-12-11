@@ -15,20 +15,33 @@ env:
   dockerfile: "package/Dockerfile"
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit-sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Checkout ref
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ inputs.refs || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve immutable SHA
+        id: resolve
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   validate:
+    needs: prepare
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - name: Checkout code without refs
-        if: ${{ inputs.refs == '' }}
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-
-      - name: Checkout code with refs
-        if: ${{ inputs.refs != '' }}
+      - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ inputs.refs }}
+          ref: ${{ needs.prepare.outputs.commit-sha }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4
@@ -37,40 +50,36 @@ jobs:
         run: make validate
 
   build:
+    needs: prepare
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - name: Checkout code without refs
-        if: ${{ inputs.refs == '' }}
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-
-      - name: Checkout code with refs
-        if: ${{ inputs.refs != '' }}
+      - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ inputs.refs }}
+          ref: ${{ needs.prepare.outputs.commit-sha }}
+          fetch-depth: 0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4
 
-      - name: Run build and package
-        run: make package
+      - name: Build binaries
+        run: make build
+
+      - name: Package container image
+        run: ./scripts/package
 
   test:
+    needs: prepare
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - name: Checkout code without refs
-        if: ${{ inputs.refs == '' }}
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-
-      - name: Checkout code with refs
-        if: ${{ inputs.refs != '' }}
+      - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ inputs.refs }}
+          ref: ${{ needs.prepare.outputs.commit-sha }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4
@@ -79,21 +88,28 @@ jobs:
         run: make test
 
   dapper-build:
-    needs: [validate, build, test]
+    needs: [prepare, validate, build, test]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
-      - name: Checkout code without refs
-        if: ${{ inputs.push == true && inputs.refs == '' }}
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - name: Require all upstream CI jobs to succeed
+        if: ${{ needs.validate.result != 'success' || needs.build.result != 'success' || needs.test.result != 'success' }}
+        run: |
+          echo "One or more required upstream CI jobs failed:"
+          echo "validate: ${{ needs.validate.result }}"
+          echo "build: ${{ needs.build.result }}"
+          echo "test: ${{ needs.test.result }}"
+          exit 1
 
-      - name: Checkout code with refs
-        if: ${{ inputs.push == true && inputs.refs != '' }}
+      - name: Checkout code
+        if: ${{ inputs.push == true }}
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ inputs.refs }}
+          ref: ${{ needs.prepare.outputs.commit-sha }}
+          fetch-depth: 0
 
       - name: Set up QEMU
         if: ${{ inputs.push == true }}
@@ -103,9 +119,9 @@ jobs:
         if: ${{ inputs.push == true }}
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4
 
-      - name: Package
+      - name: Build binaries for publishing
         if: ${{ inputs.push == true }}
-        run: make package
+        run: make build
 
       - name: Build and publish ${{ env.imageName }} image
         if: ${{ inputs.push == true }}
