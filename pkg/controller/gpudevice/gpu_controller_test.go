@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -132,4 +133,48 @@ func Test_reconcileSRIOVGPUSetupWithContainerWorkloadLabel(t *testing.T) {
 	})
 	assert.NoError(err, "expected no error while listing GPU's")
 	assert.Len(gpuList.Items, 0, "expected to find no GPU's")
+}
+
+func Test_hasDriverLabel(t *testing.T) {
+	assert := require.New(t)
+
+	// Valid standard label match
+	labels := map[string]string{"app": "nvidia-driver-daemonset"}
+	assert.True(hasDriverLabel(labels, "app=nvidia-driver-daemonset"))
+
+	// Valid GPU Operator label match
+	operatorLabels := map[string]string{"app.kubernetes.io/component": "nvidia-driver"}
+	assert.True(hasDriverLabel(operatorLabels, "app.kubernetes.io/component=nvidia-driver"))
+
+	// Key mismatch
+	assert.False(hasDriverLabel(labels, "app.kubernetes.io/component=nvidia-driver"))
+
+	// Value mismatch
+	mismatchLabels := map[string]string{"app": "other"}
+	assert.False(hasDriverLabel(mismatchLabels, "app=nvidia-driver-daemonset"))
+
+	// Malformed selector without = must not panic and return false
+	assert.False(hasDriverLabel(labels, "invalid"))
+	assert.False(hasDriverLabel(labels, ""))
+	assert.False(hasDriverLabel(nil, "app=nvidia-driver-daemonset"))
+}
+
+func Test_isNotDriverPod(t *testing.T) {
+	assert := require.New(t)
+
+	// Nil labels -> is not driver pod (true)
+	pod := &corev1.Pod{}
+	assert.True(isNotDriverPod(pod))
+
+	// Unrelated labels -> true
+	pod.Labels = map[string]string{"app": "harvester"}
+	assert.True(isNotDriverPod(pod))
+
+	// Standard legacy DaemonSet label -> false (is driver pod)
+	pod.Labels = map[string]string{"app": "nvidia-driver-daemonset"}
+	assert.False(isNotDriverPod(pod))
+
+	// NVIDIA GPU Operator label -> false (is driver pod)
+	pod.Labels = map[string]string{"app.kubernetes.io/component": "nvidia-driver"}
+	assert.False(isNotDriverPod(pod))
 }

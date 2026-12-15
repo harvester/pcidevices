@@ -67,6 +67,7 @@ const (
 	ParentSRIOVGPUDeviceLabel                        = "harvesterhci.io/parentSRIOVGPUDevice"
 	DefaultNamespace                                 = "harvester-system"
 	NvidiaDriverLabel                                = "app=nvidia-driver-daemonset"
+	NvidiaGPUOperatorLabel                           = "app.kubernetes.io/component=nvidia-driver"
 	NvidiaDriverNeededKey                            = "sriovgpu.harvesterhci.io/driver-needed"
 	CreatableVGPUTypes                               = "creatable_vgpu_types"
 	CurrentVGPUType                                  = "current_vgpu_type"

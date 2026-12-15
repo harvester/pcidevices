@@ -268,14 +268,21 @@ func (h *Handler) setupRemoteExecutor(_ string, pod *corev1.Pod) (*corev1.Pod, e
 	return pod, nil
 }
 
+func hasDriverLabel(labels map[string]string, labelSelector string) bool {
+	elements := strings.SplitN(labelSelector, "=", 2)
+	if len(elements) != 2 {
+		return false
+	}
+	val, ok := labels[elements[0]]
+	return ok && val == elements[1]
+}
+
 func isNotDriverPod(pod *corev1.Pod) bool {
 	if pod.Labels == nil {
 		return true
 	}
 
-	elements := strings.Split(v1beta1.NvidiaDriverLabel, "=")
-
-	if val, ok := pod.Labels[elements[0]]; ok && val == elements[1] {
+	if hasDriverLabel(pod.Labels, v1beta1.NvidiaDriverLabel) || hasDriverLabel(pod.Labels, v1beta1.NvidiaGPUOperatorLabel) {
 		return false
 	}
 
