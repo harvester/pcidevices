@@ -1,6 +1,9 @@
 package iommu
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -42,5 +45,26 @@ func TestGroupMapForPCIDevices(t *testing.T) {
 				t.Errorf("GroupMapForPCIDevices() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestGetGroupMap(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "45", "devices", "0000:01:00.0"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	orig := sysKernelIommuGroups
+	sysKernelIommuGroups = root
+	defer func() { sysKernelIommuGroups = orig }()
+
+	group, err := GetGroupMap("0000:01:00.0")
+	if err != nil || group != "45" {
+		t.Errorf("GetGroupMap() = %q, %v, want \"45\", nil", group, err)
+	}
+
+	// a device without a bound driver has no group on kernels that create groups at probe time
+	_, err = GetGroupMap("0001:01:00.3")
+	if !errors.Is(err, ErrGroupNotFound) {
+		t.Errorf("GetGroupMap() error = %v, want ErrGroupNotFound", err)
 	}
 }

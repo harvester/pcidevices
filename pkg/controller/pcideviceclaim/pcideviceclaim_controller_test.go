@@ -178,3 +178,28 @@ func Test_checkModulesExists(t *testing.T) {
 	assert.NoError(err)
 	assert.False(found)
 }
+
+func Test_driverBeforePassthroughOf(t *testing.T) {
+	newPD := func(inUse string, annotations map[string]string) *v1beta1.PCIDevice {
+		return &v1beta1.PCIDevice{
+			ObjectMeta: v1.ObjectMeta{Annotations: annotations},
+			Status:     v1beta1.PCIDeviceStatus{KernelDriverInUse: inUse},
+		}
+	}
+	tests := []struct {
+		name string
+		pd   *v1beta1.PCIDevice
+		want string
+	}{
+		{"first attempt uses the driver in use", newPD("ixgbe", map[string]string{v1beta1.PciDeviceDriver: "ixgbe"}), "ixgbe"},
+		{"no driver in use", newPD("", nil), ""},
+		{"retry after the bind uses the discovered driver", newPD(vfioPCIDriver, map[string]string{v1beta1.PciDeviceDriver: "nvidia"}), "nvidia"},
+		{"retry without the annotation keeps vfio-pci", newPD(vfioPCIDriver, nil), vfioPCIDriver},
+		{"device discovered on vfio-pci keeps vfio-pci", newPD(vfioPCIDriver, map[string]string{v1beta1.PciDeviceDriver: vfioPCIDriver}), vfioPCIDriver},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, driverBeforePassthroughOf(tt.pd))
+		})
+	}
+}

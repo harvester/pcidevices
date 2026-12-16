@@ -4,9 +4,11 @@ import (
 	"testing"
 
 	harvesterfake "github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
+	"github.com/harvester/harvester/pkg/webhook/types"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 
 	devicesv1beta1 "github.com/harvester/pcidevices/pkg/apis/devices.harvesterhci.io/v1beta1"
@@ -238,4 +240,62 @@ func Test_CreateGPUDeviceClaimForBaremetalWorkloadNode(t *testing.T) {
 
 	err := pciValidator.Create(nil, node1dev1Claim)
 	assert.Error(err, "expected to get error")
+}
+
+func Test_PCIDeviceClaimWithoutIommuOnArm64(t *testing.T) {
+	assert := require.New(t)
+	arm64Node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "node1",
+			Labels: map[string]string{corev1.LabelArchStable: "arm64"},
+		},
+	}
+	// arm64 kernels create the IOMMU group when a driver probes the device: the unbound A2 has no
+	// group, while a bound NVMe device on the same node has one
+	unboundGPU := &devicesv1beta1.PCIDevice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "node1-000001000",
+			Labels: map[string]string{devicesv1beta1.NodeKeyName: "node1"},
+		},
+		Status: devicesv1beta1.PCIDeviceStatus{
+			Address:  "0000:01:00.0",
+			NodeName: "node1",
+		},
+	}
+	boundNVMe := &devicesv1beta1.PCIDevice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "node1-000201000",
+			Labels: map[string]string{devicesv1beta1.NodeKeyName: "node1"},
+		},
+		Status: devicesv1beta1.PCIDeviceStatus{
+			Address:           "0002:01:00.0",
+			NodeName:          "node1",
+			KernelDriverInUse: "nvme",
+			IOMMUGroup:        "35",
+		},
+	}
+	claim := &devicesv1beta1.PCIDeviceClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "node1-000001000"},
+		Spec: devicesv1beta1.PCIDeviceClaimSpec{
+			UserName: "admin",
+			NodeName: "node1",
+			Address:  "0000:01:00.0",
+		},
+	}
+
+	arm64NodeCache := fakeclients.NodeCache(k8sfake.NewClientset(arm64Node).CoreV1().Nodes)
+	newValidator := func(objs ...runtime.Object) types.Validator {
+		fakeClient := fake.NewSimpleClientset(objs...)
+		return NewPCIDeviceClaimValidator(
+			fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices),
+			nil,
+			fakeclients.USBDeviceClaimsCache(fakeClient.DevicesV1beta1().USBDeviceClaims),
+			fakeclients.USBDeviceCache(fakeClient.DevicesV1beta1().USBDevices),
+			arm64NodeCache,
+			fakeclients.NodeDevicesCache(fakeClient.DevicesV1beta1().Nodes),
+		)
+	}
+
+	assert.NoError(newValidator(unboundGPU, boundNVMe, devicesNodeObj).Create(nil, claim), "expected the claim to be accepted on arm64 with an enabled IOMMU")
+	assert.Error(newValidator(unboundGPU, devicesNodeObj).Create(nil, claim), "expected an error when no device on the node has an IOMMU group")
 }
