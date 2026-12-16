@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -281,7 +282,7 @@ func (h *Handler) disablePassthrough(pd *v1beta1.PCIDevice) error {
 // This function unbinds the device with PCI Address addr from the given driver
 // NOTE: this function assumes that addr is on THIS NODE, only call for PCI addrs on this node
 func unbindDeviceFromDriver(addr string, driver string) error {
-	driverPath := fmt.Sprintf("/sys/bus/pci/drivers/%s", driver)
+	driverPath := pciDriverPath(driver)
 	// Check if device at addr is already bound to driver
 	if !deviceBoundToDriver(driverPath, addr) {
 		return nil
@@ -677,30 +678,75 @@ func (h *Handler) bindDeviceToOriginalDriver(pd *v1beta1.PCIDevice) error {
 		return nil
 	}
 
-	orgDriverPath := "/sys/bus/pci/drivers/" + orgDriver
+	orgDriverPath := pciDriverPath(orgDriver)
 	if deviceBoundToDriver(orgDriverPath, address) {
 		return nil
 	}
 
 	logrus.Debugf("Binding device %s [%s] to %s", pd.Name, address, orgDriver)
-	file, err := os.OpenFile(fmt.Sprintf("/sys/bus/pci/drivers/%s/bind", orgDriver), os.O_WRONLY, 0200)
-	if err != nil {
-		logrus.Errorf("Error opening bind file: %s", err)
-		return err
+	if err := writeSysfs(filepath.Join(orgDriverPath, "bind"), address); err != nil {
+		// The recorded driver may not match the device, for example when another card sat at this
+		// address when the PCIDevice was created ("write .../mlx5_core/bind: no such device"), or the
+		// driver is not loaded. Returning the error would block the removal of the claim forever, so
+		// let the kernel pick a matching driver instead.
+		logrus.Warnf("Error binding device %s to original driver %s: %v, probing a driver instead", pd.Name, orgDriver, err)
+		return h.probeOriginalDriver(pd)
 	}
-	_, err = file.WriteString(address)
-	if err != nil {
-		logrus.Errorf("Error writing to bind file: %s", err)
-		file.Close()
-		return err
-	}
-	file.Close()
 	pdCopy := pd.DeepCopy()
 
 	// update to reflect the original driver
 	pdCopy.Status.KernelDriverInUse = orgDriver
-	_, err = h.pdClient.UpdateStatus(pdCopy)
+	_, err := h.pdClient.UpdateStatus(pdCopy)
 	return err
+}
+
+// probeOriginalDriver lets the kernel bind the device to a matching driver and records that driver
+// as the original driver of the device.
+func (h *Handler) probeOriginalDriver(pd *v1beta1.PCIDevice) error {
+	address := pd.Status.Address
+	if err := probeDevice(address); err != nil {
+		logrus.Warnf("Error probing a driver for device %s: %v", pd.Name, err)
+	}
+
+	driver := boundDriver(address)
+	if driver == vfioPCIDriver {
+		// vfio-pci matched the device again through the ID that bindDeviceToVFIOPCIDriver added with
+		// new_id. Remove the ID and probe again, so that the host driver can bind the device.
+		if err := unbindDeviceFromDriver(address, vfioPCIDriver); err != nil {
+			return err
+		}
+		removeVFIODynamicID(pd)
+		if err := probeDevice(address); err != nil {
+			logrus.Warnf("Error probing a driver for device %s: %v", pd.Name, err)
+		}
+		driver = boundDriver(address)
+		if driver == vfioPCIDriver {
+			if err := unbindDeviceFromDriver(address, vfioPCIDriver); err != nil {
+				return err
+			}
+			driver = ""
+		}
+	}
+	logrus.Infof("Device %s is now bound to %q, recording it as the original driver", pd.Name, driver)
+
+	pdCopy := pd.DeepCopy()
+	pdCopy.Annotations[v1beta1.PciDeviceDriver] = driver
+	updated, err := h.pdClient.Update(pdCopy)
+	if err != nil {
+		return err
+	}
+	updated.Status.KernelDriverInUse = driver
+	_, err = h.pdClient.UpdateStatus(updated)
+	return err
+}
+
+// removeVFIODynamicID removes the vendor and device ID of the device from the IDs that vfio-pci
+// matches. Devices already bound to vfio-pci stay bound.
+func removeVFIODynamicID(pd *v1beta1.PCIDevice) {
+	id := fmt.Sprintf("%s %s", pd.Status.VendorID, pd.Status.DeviceID)
+	if err := writeSysfs(filepath.Join(pciDriverPath(vfioPCIDriver), "remove_id"), id); err != nil {
+		logrus.Debugf("Could not remove ID %s from vfio-pci: %v", id, err)
+	}
 }
 
 func deviceBoundToDriver(driverPath string, pciAddress string) bool {

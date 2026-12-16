@@ -7,6 +7,7 @@ import (
 
 	ctlnetworkv1beta1 "github.com/harvester/harvester-network-controller/pkg/generated/controllers/network.harvesterhci.io/v1beta1"
 	"github.com/jaypipes/ghw"
+	"github.com/jaypipes/ghw/pkg/pci"
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -21,6 +22,7 @@ import (
 const (
 	reconcilePeriod  = time.Second * 20
 	pciBridgeClassID = "0604"
+	vfioPCIDriver    = "vfio-pci"
 )
 
 type Handler struct {
@@ -87,6 +89,20 @@ func (h *Handler) ReconcilePCIDevices(nodename string) error {
 
 			}
 
+			if driver, changed := originalDriver(devCR, dev); changed {
+				logrus.Infof("[PCIDeviceController] updating original driver of %s from %q to %q", name, devCR.Annotations[v1beta1.PciDeviceDriver], driver)
+				devCopy := devCR.DeepCopy()
+				if devCopy.Annotations == nil {
+					devCopy.Annotations = make(map[string]string)
+				}
+				devCopy.Annotations[v1beta1.PciDeviceDriver] = driver
+				devCR, err = h.client.Update(devCopy)
+				if err != nil {
+					logrus.Errorf("[PCIDeviceController] Failed to update original driver of %s: %v", name, err)
+					return err
+				}
+			}
+
 			devCopy := devCR.DeepCopy()
 			// PCIDeviceOverrideResourceName is used by two flows:
 			//   - vGPU: the vgpu controller sets/removes this annotation on PCIDevice
@@ -137,6 +153,32 @@ func (h *Handler) ReconcilePCIDevices(nodename string) error {
 	}
 
 	return nil
+}
+
+// originalDriver returns the driver to record in the PciDeviceDriver annotation, and whether the
+// annotation must change. The annotation is written when the PCIDevice is created and the claim
+// controller binds the device back to it when passthrough is disabled, so it must follow the
+// driver the kernel actually binds:
+//   - a different device now sits at this address (for example a card moved to another slot), or
+//   - the device is bound to a host driver other than the recorded one.
+//
+// A device bound to vfio-pci keeps its annotation: vfio-pci is never the original driver.
+func originalDriver(pd *v1beta1.PCIDevice, dev *pci.Device) (string, bool) {
+	recorded := pd.Annotations[v1beta1.PciDeviceDriver]
+	driver := dev.Driver
+	if driver == vfioPCIDriver {
+		driver = ""
+	}
+
+	if dev.Vendor != nil && dev.Product != nil && pd.Status.VendorID != "" &&
+		(pd.Status.VendorID != dev.Vendor.ID || pd.Status.DeviceID != dev.Product.ID) {
+		return driver, driver != recorded
+	}
+
+	if driver != "" && driver != recorded {
+		return driver, true
+	}
+	return recorded, false
 }
 
 // IdentifyPCIBridgeDevices will identify devices which are pci bridges to skip the same
