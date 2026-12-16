@@ -1,6 +1,8 @@
 package pcideviceclaim
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -177,4 +179,97 @@ func Test_checkModulesExists(t *testing.T) {
 	found, err = checkModulesExists("../../../tests/manifests/modules", modules)
 	assert.NoError(err)
 	assert.False(found)
+}
+
+func Test_checkVFIOModulesIOMMUFD(t *testing.T) {
+	const release = "6.12.0-test"
+	type1Mod := "kernel/drivers/vfio/vfio_iommu_type1.ko.zst: kernel/drivers/vfio/vfio.ko.zst\n"
+	vfioPCIMod := "kernel/drivers/vfio/pci/vfio-pci.ko.zst: kernel/drivers/vfio/pci/vfio-pci-core.ko.zst\n"
+	loadedType1 := "vfio_iommu_type1       40960  0\nvfio_pci               16384  0\n"
+	loadedPCIOnly := "vfio_pci               16384  0\nvfio_pci_core          69632  1 vfio_pci\n"
+
+	tests := []struct {
+		name          string
+		modulesDep    string // contents of modules.dep for the running kernel
+		procModules   string
+		iommufd       bool
+		wantRequired  []string
+		wantSatisfied bool
+	}{
+		{
+			name:          "type1 kernel, type1 and vfio_pci loaded",
+			modulesDep:    type1Mod + vfioPCIMod,
+			procModules:   loadedType1,
+			wantRequired:  []string{"vfio_pci", "vfio_iommu_type1"},
+			wantSatisfied: true,
+		},
+		{
+			name:          "iommufd kernel without type1, vfio_pci loaded",
+			modulesDep:    vfioPCIMod,
+			procModules:   loadedPCIOnly,
+			iommufd:       true,
+			wantRequired:  []string{"vfio_pci"},
+			wantSatisfied: true,
+		},
+		{
+			name:          "type1 kernel without iommufd, type1 not loaded",
+			modulesDep:    type1Mod + vfioPCIMod,
+			procModules:   loadedPCIOnly,
+			wantRequired:  []string{"vfio_pci", "vfio_iommu_type1"},
+			wantSatisfied: false,
+		},
+		{
+			name:          "iommufd kernel without type1, vfio_pci not loaded",
+			modulesDep:    vfioPCIMod,
+			procModules:   "kvm                  1404928  0\n",
+			iommufd:       true,
+			wantRequired:  []string{"vfio_pci"},
+			wantSatisfied: false,
+		},
+		{
+			name:          "kernel with both iommufd and type1 still requires type1",
+			modulesDep:    type1Mod + vfioPCIMod,
+			procModules:   loadedPCIOnly,
+			iommufd:       true,
+			wantRequired:  []string{"vfio_pci", "vfio_iommu_type1"},
+			wantSatisfied: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert := require.New(t)
+			root := t.TempDir()
+			write := func(path, content string) string {
+				full := filepath.Join(root, path)
+				assert.NoError(os.MkdirAll(filepath.Dir(full), 0o755))
+				assert.NoError(os.WriteFile(full, []byte(content), 0o600))
+				return full
+			}
+			paths := vfioPaths{
+				procModules: write("proc/modules", tt.procModules),
+				modulesDir:  filepath.Join(root, "lib/modules"),
+				osRelease:   write("proc/osrelease", release+"\n"),
+				iommufd:     []string{filepath.Join(root, "sys/module/iommufd")},
+			}
+			write(filepath.Join("lib/modules", release, "modules.dep"), tt.modulesDep)
+			write(filepath.Join("lib/modules", release, "modules.builtin"), "kernel/drivers/iommu/iommufd/iommufd.ko\n")
+			if tt.iommufd {
+				assert.NoError(os.MkdirAll(paths.iommufd[0], 0o755))
+			}
+
+			required := paths.requiredVFIOModules()
+			assert.Equal(tt.wantRequired, required)
+			found, err := checkModulesExists(paths.procModules, required)
+			assert.NoError(err)
+			assert.Equal(tt.wantSatisfied, found)
+		})
+	}
+}
+
+func Test_type1AvailableUnknownRelease(t *testing.T) {
+	assert := require.New(t)
+	// Without a readable kernel release the old behaviour (require type1) is kept.
+	paths := vfioPaths{osRelease: filepath.Join(t.TempDir(), "missing")}
+	assert.True(paths.type1Available())
 }
