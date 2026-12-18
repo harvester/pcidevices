@@ -252,6 +252,9 @@ func buildVGPUMap(vgpuDevices []*v1beta1.VGPUDevice) map[string]string {
 		if vgpu.Status.UUID != "" {
 			result[vgpu.Status.UUID] = vgpu.Name
 		}
+		if vgpu.Spec.Address != "" {
+			result[vgpu.Spec.Address] = vgpu.Name
+		}
 	}
 	return result
 }
@@ -454,8 +457,18 @@ func patchGPUDevices(vm *kubevirtv1.VirtualMachine, deviceInfo map[string][]stri
 func reconcileGPUDetails(vmi *kubevirtv1.VirtualMachineInstance, envMap map[string]string, vGPUMap map[string]string) map[string][]string {
 	gpuMap := make(map[string][]string)
 	for _, device := range vmi.Spec.Domain.Devices.GPUs {
-		val, ok := envMap[util.ResourceNameToEnvVar(deviceplugins.VGPUPrefix, device.DeviceName)]
-		if ok {
+		mdevVal, mdevOK := envMap[util.ResourceNameToEnvVar(deviceplugins.VGPUPrefix, device.DeviceName)]
+		pciVal, pciOK := envMap[util.ResourceNameToEnvVar(deviceplugins.PCIResourcePrefix, device.DeviceName)]
+
+		var devices []string
+		if mdevOK && mdevVal != "" {
+			devices = append(devices, strings.Split(mdevVal, ",")...)
+		}
+		if pciOK && pciVal != "" {
+			devices = append(devices, strings.Split(pciVal, ",")...)
+		}
+
+		if len(devices) > 0 {
 			deviceInfo, deviceFound := gpuMap[device.DeviceName]
 			// if there are multiple vGPU of same type then the environment variable
 			// will contain details of all GPUs in the envMap
@@ -463,7 +476,6 @@ func reconcileGPUDetails(vmi *kubevirtv1.VirtualMachineInstance, envMap map[stri
 			// as a result all GPUs will be added in the first pass of the key not being found
 			// and we ignore subsequent lookups of the resource name key
 			if !deviceFound {
-				devices := strings.Split(val, ",")
 				for _, v := range devices {
 					deviceInfo = append(deviceInfo, vGPUMap[v])
 				}
