@@ -233,9 +233,8 @@ func (dp *PCIDevicePlugin) ListAndWatch(_ *pluginapi.Empty, s pluginapi.DevicePl
 	}()
 
 	emptyList := []*pluginapi.Device{}
-	dp.lock.Lock()
-	err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs})
-	dp.lock.Unlock()
+	// never hold dp.lock across s.Send: it can block on gRPC flow control
+	err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.snapshotDevices()})
 	if err != nil {
 		return err
 	}
@@ -243,15 +242,8 @@ func (dp *PCIDevicePlugin) ListAndWatch(_ *pluginapi.Empty, s pluginapi.DevicePl
 	for {
 		select {
 		case devHealth := <-dp.health:
-			dp.lock.Lock()
-			for _, dev := range dp.devs {
-				if devHealth.DevID == dev.ID {
-					dev.Health = devHealth.Health
-				}
-			}
-			err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs})
-			dp.lock.Unlock()
-			if err != nil {
+			devs := dp.updateHealth(devHealth)
+			if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: devs}); err != nil {
 				return err
 			}
 		case <-dp.stop:
@@ -347,6 +339,34 @@ func (dp *PCIDevicePlugin) checkDeviceHealth(pciDev *PCIDevice) string {
 		return pluginapi.Healthy
 	}
 	return pluginapi.Unhealthy
+}
+
+// snapshotDevices returns a deep copy of dp.devs taken under lock, so the
+// result can be sent to kubelet without holding the lock.
+func (dp *PCIDevicePlugin) snapshotDevices() []*pluginapi.Device {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	return dp.snapshotDevicesLocked()
+}
+
+func (dp *PCIDevicePlugin) snapshotDevicesLocked() []*pluginapi.Device {
+	devs := make([]*pluginapi.Device, 0, len(dp.devs))
+	for _, dev := range dp.devs {
+		devs = append(devs, &pluginapi.Device{ID: dev.ID, Health: dev.Health, Topology: dev.Topology})
+	}
+	return devs
+}
+
+// updateHealth applies a health update and returns a snapshot of all devices.
+func (dp *PCIDevicePlugin) updateHealth(h deviceHealth) []*pluginapi.Device {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	for _, dev := range dp.devs {
+		if h.DevID == dev.ID {
+			dev.Health = h.Health
+		}
+	}
+	return dp.snapshotDevicesLocked()
 }
 
 // snapshotPCIDevices returns a copy of the pcidevs slice, safe to iterate
