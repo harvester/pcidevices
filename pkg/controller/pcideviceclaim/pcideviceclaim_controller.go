@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -174,8 +175,81 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 	return pdc, nil
 }
 
+// vfioPaths holds the host paths used to decide which VFIO modules are required.
+// They are variables so that unit tests can point them at fixtures.
+type vfioPaths struct {
+	procModules string   // list of loaded modules
+	modulesDir  string   // /lib/modules, used to find out if vfio_iommu_type1 exists for the running kernel
+	osRelease   string   // running kernel release
+	iommufd     []string // present when the kernel provides IOMMUFD
+}
+
+var defaultVFIOPaths = vfioPaths{
+	procModules: "/proc/modules",
+	modulesDir:  "/lib/modules",
+	osRelease:   "/proc/sys/kernel/osrelease",
+	iommufd:     []string{"/sys/module/iommufd", "/dev/iommu"},
+}
+
+// iommufdProvidesVFIOContainer reports whether /dev/vfio/vfio is served by IOMMUFD.
+// Kernels built with CONFIG_IOMMUFD_VFIO_CONTAINER=y and CONFIG_VFIO_CONTAINER=n
+// (for example SUSE Linux Enterprise 16.1) do not ship vfio_iommu_type1 at all.
+// IOMMUFD is usually built in, so it never shows up in /proc/modules.
+func (p vfioPaths) iommufdProvidesVFIOContainer() bool {
+	iommufd := false
+	for _, path := range p.iommufd {
+		if _, err := os.Stat(path); err == nil {
+			iommufd = true
+			break
+		}
+	}
+	return iommufd && !p.type1Available()
+}
+
+// type1Available reports whether the running kernel has vfio_iommu_type1, either as a
+// module or built in. If the release cannot be read, assume it exists (previous behaviour).
+func (p vfioPaths) type1Available() bool {
+	release, err := os.ReadFile(p.osRelease)
+	if err != nil {
+		return true
+	}
+	kernel := strings.TrimSpace(string(release))
+	if kernel == "" || kernel == "." || kernel == ".." || strings.ContainsAny(kernel, `/\`) {
+		return true
+	}
+	dir := filepath.Join(p.modulesDir, kernel)
+	found := false
+	readable := false
+	for _, f := range []string{"modules.dep", "modules.builtin"} {
+		// #nosec No risk for path injection. Reading modules.dep/modules.builtin under /lib/modules for the running kernel, the release is validated above
+		content, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			continue
+		}
+		readable = true
+		if strings.Contains(string(content), "/vfio_iommu_type1.ko") {
+			found = true
+		}
+	}
+	return found || !readable
+}
+
+// requiredVFIOModules returns the modules that must be loaded before vfio-pci can be used.
+func (p vfioPaths) requiredVFIOModules() []string {
+	if p.iommufdProvidesVFIOContainer() {
+		return []string{"vfio_pci"}
+	}
+	return []string{"vfio_pci", "vfio_iommu_type1"}
+}
+
 func loadVfioDrivers() {
-	for _, driver := range []string{"vfio-pci", "vfio_iommu_type1"} {
+	drivers := []string{"vfio-pci"}
+	if defaultVFIOPaths.iommufdProvidesVFIOContainer() {
+		logrus.Info("IOMMUFD provides the VFIO container, vfio_iommu_type1 is not needed")
+	} else {
+		drivers = append(drivers, "vfio_iommu_type1")
+	}
+	for _, driver := range drivers {
 		logrus.Infof("Loading driver %s", driver)
 		if err := kmodule.Probe(driver, ""); err != nil {
 			logrus.Error(err)
@@ -184,7 +258,7 @@ func loadVfioDrivers() {
 }
 
 func checkVFIOModules() (bool, error) {
-	return checkModulesExists("/proc/modules", []string{"vfio_pci", "vfio_iommu_type1"})
+	return checkModulesExists(defaultVFIOPaths.procModules, defaultVFIOPaths.requiredVFIOModules())
 }
 
 // checkModulesExists checks the /proc/modules file to see if a module exists
