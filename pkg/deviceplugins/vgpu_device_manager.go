@@ -76,12 +76,18 @@ func (dp *VGPUDevicePlugin) GetCount() int {
 func NewVGPUDevicePlugin(ctx context.Context, vGPUList []string, resourceName string) *VGPUDevicePlugin {
 	serverSock := SocketPath(strings.ReplaceAll(resourceName, "/", "-"))
 
+	// Check legacy mdev path first, fallback to modern SR-IOV VF path
+	devicePath := v1beta1.MdevRoot
+	if _, err := os.Stat(filepath.Join(util.HostRootMount, v1beta1.MdevRoot)); err != nil {
+		devicePath = v1beta1.SysDevRoot
+	}
+
 	devs := constructVGPUDPIdevices(vGPUList)
 	dpi := &VGPUDevicePlugin{
 		devs:         devs,
 		socketPath:   serverSock,
 		resourceName: resourceName,
-		devicePath:   v1beta1.MdevRoot,
+		devicePath:   devicePath,
 		deviceRoot:   util.HostRootMount,
 		health:       make(chan deviceHealth),
 		initialized:  false,
@@ -210,34 +216,63 @@ func (dp *VGPUDevicePlugin) ListAndWatch(_ *pluginapi.Empty, s pluginapi.DeviceP
 	return <-errChan
 }
 
+// getVGPUDevicePath checks legacy mdev path first and falls back to modern SR-IOV VF sysfs.
+// Returns the resolved path, boolean isPCI (true if resolved via SysDevRoot), and error.
+func getVGPUDevicePath(deviceRoot, devID string) (string, bool, error) {
+	// Check legacy mdev path first (/sys/bus/mdev/devices/<devID>)
+	mdevPath := filepath.Join(deviceRoot, v1beta1.MdevRoot, devID)
+	if _, err := os.Stat(mdevPath); err == nil {
+		return mdevPath, false, nil
+	}
+	// Fallback to modern SR-IOV VF path (/sys/bus/pci/devices/<devID>)
+	pciPath := filepath.Join(deviceRoot, v1beta1.SysDevRoot, devID)
+	if _, err := os.Stat(pciPath); err == nil {
+		return pciPath, true, nil
+	}
+	return "", false, fmt.Errorf("device %s not found in mdev (%s) or pci sysfs (%s)", devID, mdevPath, pciPath)
+}
+
 func (dp *VGPUDevicePlugin) Allocate(_ context.Context, r *pluginapi.AllocateRequest) (*pluginapi.AllocateResponse, error) {
 	logrus.Debugf("Allocate request %s", r.String())
-	resourceNameEnvVar := util.ResourceNameToEnvVar(VGPUPrefix, dp.resourceName)
-	allocatedDevices := []string{}
+	mdevEnvVar := util.ResourceNameToEnvVar(VGPUPrefix, dp.resourceName)
+	pciEnvVar := util.ResourceNameToEnvVar(PCIResourcePrefix, dp.resourceName)
 	resp := new(pluginapi.AllocateResponse)
-	containerResponse := new(pluginapi.ContainerAllocateResponse)
 
 	for _, request := range r.ContainerRequests {
+		mdevAllocatedDevices := []string{}
+		pciAllocatedDevices := []string{}
 		deviceSpecs := make([]*pluginapi.DeviceSpec, 0)
 		for _, devID := range request.DevicesIDs {
 			logrus.Debugf("trying to allocate device for %s", devID)
-			devicePath := filepath.Join(v1beta1.MdevRoot, devID)
-			_, err := os.Stat(devicePath)
+			_, isPCI, err := getVGPUDevicePath(dp.deviceRoot, devID)
 			if err != nil {
-				logrus.Errorf("error allocating device %s: %v", devID, err)
-				continue
+				_, isPCI, err = getVGPUDevicePath("", devID)
+				if err != nil {
+					logrus.Errorf("error allocating device %s: %v", devID, err)
+					continue
+				}
 			}
 			deviceSpecs = append(deviceSpecs, &pluginapi.DeviceSpec{
 				ContainerPath: vfioDevicePath,
 				HostPath:      vfioDevicePath,
 				Permissions:   "mrw",
 			})
-			allocatedDevices = append(allocatedDevices, devID)
-
+			if isPCI {
+				pciAllocatedDevices = append(pciAllocatedDevices, devID)
+			} else {
+				mdevAllocatedDevices = append(mdevAllocatedDevices, devID)
+			}
 		}
+
+		containerResponse := new(pluginapi.ContainerAllocateResponse)
 		containerResponse.Devices = deviceSpecs
 		envVar := make(map[string]string)
-		envVar[resourceNameEnvVar] = strings.Join(allocatedDevices, ",")
+		if len(mdevAllocatedDevices) > 0 {
+			envVar[mdevEnvVar] = strings.Join(mdevAllocatedDevices, ",")
+		}
+		if len(pciAllocatedDevices) > 0 {
+			envVar[pciEnvVar] = strings.Join(pciAllocatedDevices, ",")
+		}
 
 		containerResponse.Envs = envVar
 		resp.ContainerResponses = append(resp.ContainerResponses, containerResponse)
@@ -260,26 +295,25 @@ func (dp *VGPUDevicePlugin) healthCheck() error {
 	logrus.Infof("check device path %s", devicePath)
 	// Start watching the files before we check for their existence to avoid races
 	dirName := filepath.Dir(devicePath)
-	err = watcher.Add(dirName)
-	if err != nil {
-		return fmt.Errorf("failed to add the device root path to the watcher: %v", err)
+	if err := watcher.Add(dirName); err != nil {
+		logrus.Warnf("failed to add device root path %s to watcher: %v", dirName, err)
 	}
 
-	_, err = os.Stat(devicePath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("could not stat the device: %v", err)
-		}
+	if _, err := os.Stat(devicePath); err == nil {
+		_ = watcher.Add(devicePath)
 	}
 
 	// probe all devices
 	for _, dev := range dp.devs {
-		// get iommuGroup from PCI Addr
-		vgpuDevice := filepath.Join(devicePath, dev.ID)
-		logrus.Infof("adding device %s for watch in plugin %s", vgpuDevice, dp.resourceName)
-		err = watcher.Add(vgpuDevice)
+		vgpuDevice, _, err := getVGPUDevicePath(dp.deviceRoot, dev.ID)
 		if err != nil {
-			return fmt.Errorf("failed to add the device %s to the watcher: %v", vgpuDevice, err)
+			logrus.Warnf("device %s not found on mdev or sysfs: %v", dev.ID, err)
+			continue
+		}
+		logrus.Infof("adding device %s for watch in plugin %s", vgpuDevice, dp.resourceName)
+		if err := watcher.Add(vgpuDevice); err != nil {
+			logrus.Warnf("failed to watch device %s at %s: %v", dev.ID, vgpuDevice, err)
+			continue
 		}
 		monitoredDevices[dev.ID] = vgpuDevice
 	}
