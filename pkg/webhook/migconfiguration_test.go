@@ -214,3 +214,215 @@ func Test_DisableMigConfigurationWithoutInUseVGPU(t *testing.T) {
 	err := migValidator.Update(nil, migConfig2, migConfig2Copy)
 	assert.NoError(err, "expected no error while disabling MIGConfiguration")
 }
+
+// Test_DynamicMaxMIGProfilesOnModernGPU verifies that on modern multi-die architectures
+// reporting higher instance totals, requested instances beyond 7 are permitted up to the hardware total.
+func Test_DynamicMaxMIGProfilesOnModernGPU(t *testing.T) {
+	modernConfig := migConfig1.DeepCopy()
+	modernConfig.Status.ProfileStatus = []devicesv1beta1.MigProfileStatus{
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 1g.23gb",
+				ID:   30,
+			},
+			Available: 14,
+			Total:     14,
+		},
+	}
+	modernConfigCopy := modernConfig.DeepCopy()
+	modernConfigCopy.Spec.ProfileSpec = []devicesv1beta1.MigProfileRequest{
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 1g.23gb",
+				ID:   30,
+			},
+			Requested: 10,
+		},
+	}
+	modernConfigCopy.Spec.Enabled = true
+	assert := require.New(t)
+	err := migValidator.Update(nil, modernConfig, modernConfigCopy)
+	assert.NoError(err, "expected no error when requesting 10 instances on modern GPU supporting 14")
+}
+
+// Test_ExceedCombinedComputeSlices checks if mixed profile requests exceed total GPU compute slices
+// even when total instance count is <= 7 (e.g. two 3g profiles + one 2g profile = 8 slices > 7).
+func Test_ExceedCombinedComputeSlices(t *testing.T) {
+	mixedConfig := migConfig1.DeepCopy()
+	mixedConfig.Status.ProfileStatus = []devicesv1beta1.MigProfileStatus{
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 3g.20gb",
+				ID:   9,
+			},
+			Available: 2,
+			Total:     2,
+		},
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 2g.10gb",
+				ID:   14,
+			},
+			Available: 3,
+			Total:     3,
+		},
+	}
+	mixedConfig.Spec.ProfileSpec = []devicesv1beta1.MigProfileRequest{
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 3g.20gb",
+				ID:   9,
+			},
+			Requested: 2, // 2 * 3 = 6 slices
+		},
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 2g.10gb",
+				ID:   14,
+			},
+			Requested: 1, // 1 * 2 = 2 slices, total = 8 slices > 7
+		},
+	}
+	mixedConfig.Spec.Enabled = true
+	assert := require.New(t)
+	err := migValidator.Update(nil, migConfig1, mixedConfig)
+	assert.ErrorContains(err, "Combined requested GPU compute slices (8) exceeds available GPU slices (7)")
+}
+
+// Test_DisableOverAllocatedMIGConfiguration verifies that if an existing configuration
+// has over-allocated compute slices, disabling it is permitted for recovery.
+func Test_DisableOverAllocatedMIGConfiguration(t *testing.T) {
+	overAllocated := migConfig2.DeepCopy()
+	overAllocated.Spec.Enabled = true
+	overAllocated.Spec.ProfileSpec = []devicesv1beta1.MigProfileRequest{
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 3g.20gb",
+				ID:   9,
+			},
+			Requested: 2, // 6 slices
+		},
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 2g.10gb",
+				ID:   14,
+			},
+			Requested: 1, // 2 slices -> total 8 > 7
+		},
+	}
+
+	disabling := overAllocated.DeepCopy()
+	disabling.Spec.Enabled = false
+
+	assert := require.New(t)
+	err := migValidator.Update(nil, overAllocated, disabling)
+	assert.NoError(err, "expected disabling to succeed even if existing configuration was over-allocated")
+}
+
+// Test_ExceedCombinedComputeSlices_MismatchedName verifies that slice accounting resolves
+// requested profile IDs against Status.ProfileStatus canonical names rather than trusting
+// potentially misleading or inaccurate names in the request.
+func Test_ExceedCombinedComputeSlices_MismatchedName(t *testing.T) {
+	mixedConfig := migConfig1.DeepCopy()
+	mixedConfig.Status.ProfileStatus = []devicesv1beta1.MigProfileStatus{
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 3g.20gb",
+				ID:   9,
+			},
+			Available: 2,
+			Total:     2,
+		},
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 2g.10gb",
+				ID:   14,
+			},
+			Available: 3,
+			Total:     3,
+		},
+	}
+	// The request supplies misleading names like "MIG 1g.5gb", but IDs 9 (3g) and 14 (2g)
+	// require 2*3 + 1*2 = 8 compute slices, which exceeds the 7-slice GPU capacity.
+	mixedConfig.Spec.ProfileSpec = []devicesv1beta1.MigProfileRequest{
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 1g.5gb",
+				ID:   9,
+			},
+			Requested: 2,
+		},
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 1g.5gb",
+				ID:   14,
+			},
+			Requested: 1,
+		},
+	}
+	mixedConfig.Spec.Enabled = true
+	assert := require.New(t)
+	err := migValidator.Update(nil, migConfig1, mixedConfig)
+	assert.ErrorContains(err, "Combined requested GPU compute slices (8) exceeds available GPU slices (7)")
+}
+
+// Test_MetadataOnlyUpdate_DoesNotRevalidateSlices verifies that metadata updates (labels, annotations)
+// to an already-enabled configuration do not revalidate slice capacity.
+func Test_MetadataOnlyUpdate_DoesNotRevalidateSlices(t *testing.T) {
+	enabledConfig := migConfig2.DeepCopy()
+	enabledConfig.Spec.Enabled = true
+	enabledConfig.Spec.ProfileSpec = []devicesv1beta1.MigProfileRequest{
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 3g.20gb",
+				ID:   9,
+			},
+			Requested: 2,
+		},
+		{
+			MigProfiles: devicesv1beta1.MigProfiles{
+				Name: "MIG 2g.10gb",
+				ID:   14,
+			},
+			Requested: 1,
+		},
+	}
+	enabledConfig.Status.ProfileStatus = []devicesv1beta1.MigProfileStatus{
+		{
+			MigProfiles: enabledConfig.Spec.ProfileSpec[0].MigProfiles,
+			Available:   2,
+			Total:       2,
+		},
+		{
+			MigProfiles: enabledConfig.Spec.ProfileSpec[1].MigProfiles,
+			Available:   3,
+			Total:       3,
+		},
+	}
+
+	updatedMetadataConfig := enabledConfig.DeepCopy()
+	if updatedMetadataConfig.Labels == nil {
+		updatedMetadataConfig.Labels = make(map[string]string)
+	}
+	updatedMetadataConfig.Labels["custom-label"] = "test-value"
+
+	assert := require.New(t)
+	err := migValidator.Update(nil, enabledConfig, updatedMetadataConfig)
+	assert.NoError(err, "expected metadata-only update on enabled configuration to succeed without revalidation")
+}
+
+// Test_DisableAndModifyProfileSpec_Rejected verifies that attempting to modify ProfileSpec
+// while disabling a synced configuration is rejected by the immutability guard.
+func Test_DisableAndModifyProfileSpec_Rejected(t *testing.T) {
+	syncedConfig := migConfig2.DeepCopy()
+	syncedConfig.Spec.Enabled = true
+	syncedConfig.Status.Status = devicesv1beta1.MIGConfigurationSynced
+
+	disablingAndModifying := syncedConfig.DeepCopy()
+	disablingAndModifying.Spec.Enabled = false
+	disablingAndModifying.Spec.ProfileSpec[0].Requested = 2
+
+	assert := require.New(t)
+	err := migValidator.Update(nil, syncedConfig, disablingAndModifying)
+	assert.ErrorContains(err, "cannot be modified unless configuration is disabled")
+}
