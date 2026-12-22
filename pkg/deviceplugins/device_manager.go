@@ -37,6 +37,8 @@ import (
 	"kubevirt.io/client-go/log"
 	"kubevirt.io/kubevirt/pkg/util"
 	pluginapi "kubevirt.io/kubevirt/pkg/virt-handler/device-manager/deviceplugin/v1beta1"
+
+	"github.com/harvester/pcidevices/pkg/apis/devices.harvesterhci.io/v1beta1"
 )
 
 const (
@@ -53,25 +55,28 @@ type PCIDevice struct {
 	pciAddress string
 	iommuGroup string
 	numaNode   int
+	isVGPU     bool
 }
 
 type PCIDevicePlugin struct {
-	pcidevs       []*PCIDevice
-	devs          []*pluginapi.Device
-	server        *grpc.Server
-	socketPath    string
-	stop          <-chan struct{}
-	health        chan deviceHealth
-	devicePath    string
-	resourceName  string
-	done          chan struct{}
-	deviceRoot    string
-	iommuToPCIMap map[string]string
-	initialized   bool
-	lock          *sync.Mutex
-	deregistered  chan struct{}
-	starter       *DeviceStarter
-	ctx           context.Context
+	pcidevs             []*PCIDevice
+	devs                []*pluginapi.Device
+	server              *grpc.Server
+	socketPath          string
+	stop                <-chan struct{}
+	health              chan deviceHealth
+	devicePath          string
+	resourceName        string
+	done                chan struct{}
+	deviceRoot          string
+	sysDevRoot          string
+	healthCheckInterval time.Duration
+	iommuToPCIMap       map[string]string
+	initialized         bool
+	lock                *sync.Mutex
+	deregistered        chan struct{}
+	starter             *DeviceStarter
+	ctx                 context.Context
 }
 
 type DeviceStarter struct {
@@ -99,6 +104,14 @@ func (d *PCIDevice) GetID() string {
 	return d.pciID
 }
 
+func (dp *PCIDevicePlugin) SetSysDevRoot(root string) {
+	dp.sysDevRoot = root
+}
+
+func (dp *PCIDevicePlugin) SetHealthCheckInterval(interval time.Duration) {
+	dp.healthCheckInterval = interval
+}
+
 func NewPCIDevicePlugin(ctx context.Context, pciDevices []*PCIDevice, resourceName string) *PCIDevicePlugin {
 	serverSock := SocketPath(strings.ReplaceAll(resourceName, "/", "-"))
 	iommuToPCIMap := make(map[string]string)
@@ -107,16 +120,18 @@ func NewPCIDevicePlugin(ctx context.Context, pciDevices []*PCIDevice, resourceNa
 
 	devs := constructDPIdevices(pciDevices, iommuToPCIMap)
 	dpi := &PCIDevicePlugin{
-		pcidevs:       pciDevices,
-		devs:          devs,
-		socketPath:    serverSock,
-		resourceName:  resourceName,
-		devicePath:    vfioDevicePath,
-		deviceRoot:    util.HostRootMount,
-		iommuToPCIMap: iommuToPCIMap,
-		health:        make(chan deviceHealth),
-		initialized:   false,
-		lock:          &sync.Mutex{},
+		pcidevs:             pciDevices,
+		devs:                devs,
+		socketPath:          serverSock,
+		resourceName:        resourceName,
+		devicePath:          vfioDevicePath,
+		deviceRoot:          util.HostRootMount,
+		sysDevRoot:          v1beta1.SysDevRoot,
+		healthCheckInterval: 2 * time.Second,
+		iommuToPCIMap:       iommuToPCIMap,
+		health:              make(chan deviceHealth),
+		initialized:         false,
+		lock:                &sync.Mutex{},
 		starter: &DeviceStarter{
 			started:  false,
 			stopChan: make(chan struct{}),
@@ -218,7 +233,8 @@ func (dp *PCIDevicePlugin) ListAndWatch(_ *pluginapi.Empty, s pluginapi.DevicePl
 	}()
 
 	emptyList := []*pluginapi.Device{}
-	err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs})
+	// never hold dp.lock across s.Send: it can block on gRPC flow control
+	err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.snapshotDevices()})
 	if err != nil {
 		return err
 	}
@@ -226,15 +242,10 @@ func (dp *PCIDevicePlugin) ListAndWatch(_ *pluginapi.Empty, s pluginapi.DevicePl
 	for {
 		select {
 		case devHealth := <-dp.health:
-			for _, dev := range dp.devs {
-				if devHealth.DevID == dev.ID {
-					dev.Health = devHealth.Health
-				}
-			}
-			if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs}); err != nil {
+			devs := dp.updateHealth(devHealth)
+			if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: devs}); err != nil {
 				return err
 			}
-			logrus.Debugf("Sending ListAndWatchResponse for device with dpi.devs = %v", dp.devs)
 		case <-dp.stop:
 			done = true
 		case <-dp.done:
@@ -291,6 +302,93 @@ func (dp *PCIDevicePlugin) Allocate(_ context.Context, r *pluginapi.AllocateRequ
 	return resp, nil
 }
 
+func (dp *PCIDevicePlugin) isVGPUDevice(pciDev *PCIDevice) bool {
+	if pciDev.isVGPU {
+		return true
+	}
+	// Check sysfs: if /sys/bus/pci/devices/<pciAddress>/nvidia exists
+	nvidiaDir := filepath.Join(dp.sysDevRoot, pciDev.pciAddress, "nvidia")
+	if _, err := os.Stat(nvidiaDir); err == nil {
+		pciDev.isVGPU = true
+		return true
+	}
+	return false
+}
+
+func (dp *PCIDevicePlugin) checkDeviceHealth(pciDev *PCIDevice) string {
+	if dp.isVGPUDevice(pciDev) {
+		vgpuTypePath := filepath.Join(dp.sysDevRoot, pciDev.pciAddress, "nvidia", v1beta1.CurrentVGPUType)
+		data, err := os.ReadFile(vgpuTypePath)
+		if err != nil {
+			return pluginapi.Unhealthy
+		}
+		currentType := strings.TrimSpace(string(data))
+		if currentType == "" || currentType == "0" {
+			return pluginapi.Unhealthy
+		}
+		return pluginapi.Healthy
+	}
+
+	// Regular PCI passthrough device
+	iommuGroup, ok := dp.iommuToPCIMap[pciDev.pciAddress]
+	if !ok || iommuGroup == "" {
+		return pluginapi.Unhealthy
+	}
+	vfioDevice := filepath.Join(dp.deviceRoot, dp.devicePath, iommuGroup)
+	if _, err := os.Stat(vfioDevice); err == nil {
+		return pluginapi.Healthy
+	}
+	return pluginapi.Unhealthy
+}
+
+// snapshotDevices returns a deep copy of dp.devs taken under lock, so the
+// result can be sent to kubelet without holding the lock.
+func (dp *PCIDevicePlugin) snapshotDevices() []*pluginapi.Device {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	return dp.snapshotDevicesLocked()
+}
+
+func (dp *PCIDevicePlugin) snapshotDevicesLocked() []*pluginapi.Device {
+	devs := make([]*pluginapi.Device, 0, len(dp.devs))
+	for _, dev := range dp.devs {
+		devs = append(devs, &pluginapi.Device{ID: dev.ID, Health: dev.Health, Topology: dev.Topology})
+	}
+	return devs
+}
+
+// updateHealth applies a health update and returns a snapshot of all devices.
+func (dp *PCIDevicePlugin) updateHealth(h deviceHealth) []*pluginapi.Device {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	for _, dev := range dp.devs {
+		if h.DevID == dev.ID {
+			dev.Health = h.Health
+		}
+	}
+	return dp.snapshotDevicesLocked()
+}
+
+// snapshotPCIDevices returns a copy of the pcidevs slice, safe to iterate
+// while AddDevice appends to the original.
+func (dp *PCIDevicePlugin) snapshotPCIDevices() []*PCIDevice {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	return append([]*PCIDevice(nil), dp.pcidevs...)
+}
+
+// currentHealth returns the health last advertised for the device, under lock.
+func (dp *PCIDevicePlugin) currentHealth(id string) (string, bool) {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	for _, dev := range dp.devs {
+		if dev.ID == id {
+			return dev.Health, true
+		}
+	}
+	return "", false
+}
+
 func (dp *PCIDevicePlugin) healthCheck() error {
 	logger := log.DefaultLogger()
 	monitoredDevices := make(map[string]string)
@@ -305,16 +403,12 @@ func (dp *PCIDevicePlugin) healthCheck() error {
 
 	// Start watching the files before we check for their existence to avoid races
 	dirName := filepath.Dir(devicePath)
-	err = watcher.Add(dirName)
-	if err != nil {
-		return fmt.Errorf("failed to add the device root path to the watcher: %v", err)
+	if err := watcher.Add(dirName); err != nil {
+		logger.Reason(err).Warningf("failed to add device root path %s to watcher", dirName)
 	}
 
-	_, err = os.Stat(devicePath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("could not stat the device: %v", err)
-		}
+	if _, err := os.Stat(devicePath); err == nil {
+		_ = watcher.Add(devicePath)
 	}
 
 	// probe all devices
@@ -323,9 +417,8 @@ func (dp *PCIDevicePlugin) healthCheck() error {
 		for pciAddr, iommuGroup := range dp.iommuToPCIMap {
 			if pciAddr == dev.ID {
 				vfioDevice := filepath.Join(devicePath, iommuGroup)
-				err = watcher.Add(vfioDevice)
-				if err != nil {
-					return fmt.Errorf("failed to add the device %s to the watcher: %v", vfioDevice, err)
+				if _, err := os.Stat(vfioDevice); err == nil {
+					_ = watcher.Add(vfioDevice)
 				}
 				monitoredDevices[dev.ID] = vfioDevice
 			}
@@ -333,42 +426,85 @@ func (dp *PCIDevicePlugin) healthCheck() error {
 	}
 
 	dirName = filepath.Dir(dp.socketPath)
-	err = watcher.Add(dirName)
-
-	if err != nil {
+	if err := watcher.Add(dirName); err != nil {
 		return fmt.Errorf("failed to add the device-plugin kubelet path to the watcher: %v", err)
 	}
-	_, err = os.Stat(dp.socketPath)
-	if err != nil {
-		return fmt.Errorf("failed to stat the device-plugin socket: %v", err)
+	if _, err := os.Stat(dp.socketPath); err == nil {
+		_ = watcher.Add(dp.socketPath)
 	}
 
-	err = watcher.Add(dp.socketPath)
-	if err != nil {
-		return fmt.Errorf("failed to watch device-plugin socket: %v", err)
+	interval := dp.healthCheckInterval
+	if interval == 0 {
+		interval = 2 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	// Run initial health check for all devices
+	for _, pciDev := range dp.snapshotPCIDevices() {
+		health := dp.checkDeviceHealth(pciDev)
+		if health == pluginapi.Healthy {
+			select {
+			case dp.health <- deviceHealth{
+				DevID:  pciDev.pciAddress,
+				Health: pluginapi.Healthy,
+			}:
+			case <-dp.stop:
+				return nil
+			}
+		}
 	}
 
 	for {
 		select {
 		case <-dp.stop:
 			return nil
+		case <-ticker.C:
+			for _, pciDev := range dp.snapshotPCIDevices() {
+				health := dp.checkDeviceHealth(pciDev)
+				if current, ok := dp.currentHealth(pciDev.pciAddress); ok && current != health {
+					logger.Infof("device %s health changed to %s for plugin %s", pciDev.pciAddress, health, dp.resourceName)
+					select {
+					case dp.health <- deviceHealth{
+						DevID:  pciDev.pciAddress,
+						Health: health,
+					}:
+					case <-dp.stop:
+						return nil
+					}
+				}
+			}
 		case err := <-watcher.Errors:
 			logger.Reason(err).Errorf("error watching devices and device plugin directory")
 		case event := <-watcher.Events:
 			logger.V(4).Infof("health Event: %v", event)
 			if monDevID, exist := monitoredDevices[event.Name]; exist {
-				// Health in this case is if the device path actually exists
 				if event.Op == fsnotify.Create {
-					logger.Infof("monitored device %s appeared", dp.resourceName)
-					dp.health <- deviceHealth{
-						DevID:  monDevID,
-						Health: pluginapi.Healthy,
+					for _, pciDev := range dp.pcidevs {
+						if pciDev.pciAddress == monDevID {
+							health := dp.checkDeviceHealth(pciDev)
+							if health == pluginapi.Healthy {
+								logger.Infof("monitored device %s appeared and healthy", dp.resourceName)
+								select {
+								case dp.health <- deviceHealth{
+									DevID:  monDevID,
+									Health: pluginapi.Healthy,
+								}:
+								case <-dp.stop:
+									return nil
+								}
+							}
+						}
 					}
 				} else if (event.Op == fsnotify.Remove) || (event.Op == fsnotify.Rename) {
 					logger.Infof("monitored device %s disappeared", dp.resourceName)
-					dp.health <- deviceHealth{
+					select {
+					case dp.health <- deviceHealth{
 						DevID:  monDevID,
 						Health: pluginapi.Unhealthy,
+					}:
+					case <-dp.stop:
+						return nil
 					}
 				}
 			} else if event.Name == dp.socketPath && event.Op == fsnotify.Remove {
