@@ -155,15 +155,20 @@ func VGPUDeviceByResourceName(obj *v1beta1.VGPUDevice) ([]string, error) {
 
 func GeneratevGPUDeviceName(deviceName string) string {
 	deviceName = strings.TrimSpace(deviceName)
-	//deviceName = strings.ToUpper(deviceName)
 	deviceName = strings.ReplaceAll(deviceName, "/", "_")
 	deviceName = strings.ReplaceAll(deviceName, ".", "_")
-	//deviceName = strings.Replace(deviceName, "-", "_", -1)
+
+	// collapse whitespace
 	reg, _ := regexp.Compile(`\s+`)
 	deviceName = reg.ReplaceAllString(deviceName, "_")
-	// Removes any char other than alphanumeric and underscore
-	reg, _ = regexp.Compile(`^a-zA-Z0-9_-.]+`)
+
+	// Removes any char other than alphanumeric, underscore, dash, and dot
+	reg, _ = regexp.Compile(`[^a-zA-Z0-9_\-.]+`)
 	deviceName = reg.ReplaceAllString(deviceName, "")
+
+	// For legacy compatibility, we keep nvidia.com prefix for now but
+	// the regex parsing is fixed. If we ever drop backwards compatibility,
+	// this prefix should be dynamic.
 	return fmt.Sprintf("nvidia.com/%s", deviceName)
 }
 
