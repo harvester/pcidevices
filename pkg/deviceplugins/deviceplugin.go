@@ -63,12 +63,26 @@ func Create(ctx context.Context,
 
 // This function adds the PCIDevice to the device plugin, or creates the device plugin if it doesn't exist
 func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) error {
-	_, exists := dp.iommuToPCIMap[pd.Status.Address]
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+
+	oldGroup, exists := dp.iommuToPCIMap[pd.Status.Address]
 
 	// made AddDevice idempotent to make reconciles easier
 	// if device address doesnt exist in iommuGroupMap then it needs to be added
-	// if it exists then no-op
-	if !exists {
+	// if it exists then only refresh state that can change when the same address
+	// is reused, e.g. a recreated SR-IOV VF that got a different IOMMU group
+	if exists {
+		if newGroup := pd.Status.IOMMUGroup; newGroup != "" && newGroup != oldGroup {
+			logrus.Infof("IOMMU group of %s changed from %s to %s", pd.Status.Address, oldGroup, newGroup)
+			dp.iommuToPCIMap[pd.Status.Address] = newGroup
+			for _, p := range dp.pcidevs {
+				if p.pciAddress == pd.Status.Address {
+					p.iommuGroup = newGroup
+				}
+			}
+		}
+	} else {
 		resourceName := pd.Status.ResourceName
 		logrus.Infof("Adding new claimed %s to device plugin", resourceName)
 		pcidevs := []*PCIDevice{{
@@ -78,6 +92,7 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 			iommuGroup: pd.Status.IOMMUGroup,
 		}}
 		devs := constructDPIdevices(pcidevs, dp.iommuToPCIMap)
+		dp.pcidevs = append(dp.pcidevs, pcidevs...)
 		dp.devs = append(dp.devs, devs...)
 		dp.MarkPCIDeviceAsHealthy(resourceName, pdc.Spec.Address)
 	}
