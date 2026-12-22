@@ -233,7 +233,9 @@ func (dp *PCIDevicePlugin) ListAndWatch(_ *pluginapi.Empty, s pluginapi.DevicePl
 	}()
 
 	emptyList := []*pluginapi.Device{}
+	dp.lock.Lock()
 	err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs})
+	dp.lock.Unlock()
 	if err != nil {
 		return err
 	}
@@ -241,15 +243,17 @@ func (dp *PCIDevicePlugin) ListAndWatch(_ *pluginapi.Empty, s pluginapi.DevicePl
 	for {
 		select {
 		case devHealth := <-dp.health:
+			dp.lock.Lock()
 			for _, dev := range dp.devs {
 				if devHealth.DevID == dev.ID {
 					dev.Health = devHealth.Health
 				}
 			}
-			if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs}); err != nil {
+			err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs})
+			dp.lock.Unlock()
+			if err != nil {
 				return err
 			}
-			logrus.Debugf("Sending ListAndWatchResponse for device with dpi.devs = %v", dp.devs)
 		case <-dp.stop:
 			done = true
 		case <-dp.done:
@@ -345,6 +349,26 @@ func (dp *PCIDevicePlugin) checkDeviceHealth(pciDev *PCIDevice) string {
 	return pluginapi.Unhealthy
 }
 
+// snapshotPCIDevices returns a copy of the pcidevs slice, safe to iterate
+// while AddDevice appends to the original.
+func (dp *PCIDevicePlugin) snapshotPCIDevices() []*PCIDevice {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	return append([]*PCIDevice(nil), dp.pcidevs...)
+}
+
+// currentHealth returns the health last advertised for the device, under lock.
+func (dp *PCIDevicePlugin) currentHealth(id string) (string, bool) {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	for _, dev := range dp.devs {
+		if dev.ID == id {
+			return dev.Health, true
+		}
+	}
+	return "", false
+}
+
 func (dp *PCIDevicePlugin) healthCheck() error {
 	logger := log.DefaultLogger()
 	monitoredDevices := make(map[string]string)
@@ -397,7 +421,7 @@ func (dp *PCIDevicePlugin) healthCheck() error {
 	defer ticker.Stop()
 
 	// Run initial health check for all devices
-	for _, pciDev := range dp.pcidevs {
+	for _, pciDev := range dp.snapshotPCIDevices() {
 		health := dp.checkDeviceHealth(pciDev)
 		if health == pluginapi.Healthy {
 			select {
@@ -416,19 +440,17 @@ func (dp *PCIDevicePlugin) healthCheck() error {
 		case <-dp.stop:
 			return nil
 		case <-ticker.C:
-			for _, pciDev := range dp.pcidevs {
+			for _, pciDev := range dp.snapshotPCIDevices() {
 				health := dp.checkDeviceHealth(pciDev)
-				for _, dev := range dp.devs {
-					if dev.ID == pciDev.pciAddress && dev.Health != health {
-						logger.Infof("device %s health changed to %s for plugin %s", pciDev.pciAddress, health, dp.resourceName)
-						select {
-						case dp.health <- deviceHealth{
-							DevID:  pciDev.pciAddress,
-							Health: health,
-						}:
-						case <-dp.stop:
-							return nil
-						}
+				if current, ok := dp.currentHealth(pciDev.pciAddress); ok && current != health {
+					logger.Infof("device %s health changed to %s for plugin %s", pciDev.pciAddress, health, dp.resourceName)
+					select {
+					case dp.health <- deviceHealth{
+						DevID:  pciDev.pciAddress,
+						Health: health,
+					}:
+					case <-dp.stop:
+						return nil
 					}
 				}
 			}

@@ -90,7 +90,8 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 		} else if pdc != nil {
 			if pdc.Labels != nil && pdc.Labels[v1beta1.ParentSRIOVGPUDeviceLabel] != "" {
 				isVGPU = true
-			} else if pdc.Annotations != nil && pdc.Annotations[v1beta1.SkipVFIOBindingAnnotationKey] == "true" {
+			} else if _, ok := pdc.Annotations[v1beta1.SkipVFIOBindingAnnotationKey]; ok {
+				// same presence-only semantics as skipDeviceBindingOp
 				isVGPU = true
 			}
 		}
