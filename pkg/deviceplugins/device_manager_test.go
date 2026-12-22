@@ -251,3 +251,16 @@ func Test_healthCheck_DynamicPolling(t *testing.T) {
 		t.Fatal("healthCheck did not terminate after stopChan was closed")
 	}
 }
+
+func Test_isVGPUDevice(t *testing.T) {
+	assert := require.New(t)
+	label := map[string]string{v1beta1.ParentSRIOVGPUDeviceLabel: "hv1-0000d8000"}
+
+	assert.True(isVGPUDevice(&v1beta1.PCIDevice{ObjectMeta: metav1.ObjectMeta{Labels: label}}, nil))
+	assert.True(isVGPUDevice(&v1beta1.PCIDevice{}, &v1beta1.PCIDeviceClaim{ObjectMeta: metav1.ObjectMeta{Labels: label}}))
+	// skip-vfio-binding alone is not vGPU identity
+	assert.False(isVGPUDevice(&v1beta1.PCIDevice{}, &v1beta1.PCIDeviceClaim{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{v1beta1.SkipVFIOBindingAnnotationKey: ""},
+	}}))
+	assert.False(isVGPUDevice(&v1beta1.PCIDevice{}, nil))
+}

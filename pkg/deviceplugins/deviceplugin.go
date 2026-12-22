@@ -39,6 +39,17 @@ func Find(
 	return dp
 }
 
+// isVGPUDevice is the single source of positive vGPU identity for Create and
+// AddDevice: the device (or its claim) carries the parent SR-IOV GPU label.
+// The skip-vfio-binding annotation is deliberately not used: it only opts out
+// of VFIO binding and is not specific to NVIDIA vGPU.
+func isVGPUDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) bool {
+	if pd != nil && pd.Labels[v1beta1.ParentSRIOVGPUDeviceLabel] != "" {
+		return true
+	}
+	return pdc != nil && pdc.Labels[v1beta1.ParentSRIOVGPUDeviceLabel] != ""
+}
+
 // Creates a new PCIDevicePlugin with that resourceName, and returns it
 func Create(ctx context.Context,
 	resourceName string,
@@ -48,16 +59,12 @@ func Create(ctx context.Context,
 	// Check if there are any PCIDevicePlugins with that resourceName
 	pcidevs := make([]*PCIDevice, 0, len(pdsWithSameResourceName))
 	for _, pd := range pdsWithSameResourceName {
-		isVGPU := false
-		if pd.Labels != nil && pd.Labels[v1beta1.ParentSRIOVGPUDeviceLabel] != "" {
-			isVGPU = true
-		}
 		pcidevs = append(pcidevs, &PCIDevice{
 			pciID:      pd.Status.Address,
 			driver:     pd.Status.KernelDriverInUse,
 			pciAddress: pd.Status.Address, // this redundancy is here to distinguish between the ID and the PCI Address. They have the same value but mean different things
 			iommuGroup: pd.Status.IOMMUGroup,
-			isVGPU:     isVGPU,
+			isVGPU:     isVGPUDevice(pd, nil),
 		})
 	}
 	// Create the DevicePlugin - initial health is determined by healthCheck()
@@ -84,24 +91,12 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 		}
 		logrus.Infof("Adding new claimed %s to device plugin", resourceName)
 
-		isVGPU := false
-		if pd.Labels != nil && pd.Labels[v1beta1.ParentSRIOVGPUDeviceLabel] != "" {
-			isVGPU = true
-		} else if pdc != nil {
-			if pdc.Labels != nil && pdc.Labels[v1beta1.ParentSRIOVGPUDeviceLabel] != "" {
-				isVGPU = true
-			} else if _, ok := pdc.Annotations[v1beta1.SkipVFIOBindingAnnotationKey]; ok {
-				// same presence-only semantics as skipDeviceBindingOp
-				isVGPU = true
-			}
-		}
-
 		pcidev := &PCIDevice{
 			pciID:      pd.Status.Address,
 			driver:     pd.Status.KernelDriverInUse,
 			pciAddress: pd.Status.Address,
 			iommuGroup: pd.Status.IOMMUGroup,
-			isVGPU:     isVGPU,
+			isVGPU:     isVGPUDevice(pd, pdc),
 		}
 		pcidevs := []*PCIDevice{pcidev}
 		devs := constructDPIdevices(pcidevs, dp.iommuToPCIMap)
