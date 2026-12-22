@@ -10,6 +10,7 @@ import (
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	"github.com/sirupsen/logrus"
 	admissionregv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 
@@ -65,8 +66,14 @@ func (pdc *pciDeviceClaimValidator) Create(_ *types.Request, newObj runtime.Obje
 	}
 
 	if pciDev.Status.IOMMUGroup == "" {
-		logrus.Errorf("pcidevice %s has no iommuGroup available", pciDev.Name)
-		return fmt.Errorf("pcidevice %s has no iommuGroup available", pciDev.Name)
+		groupOnProbe, err := pdc.iommuGroupCreatedOnProbe(pciDev)
+		if err != nil {
+			return err
+		}
+		if !groupOnProbe {
+			logrus.Errorf("pcidevice %s has no iommuGroup available", pciDev.Name)
+			return fmt.Errorf("pcidevice %s has no iommuGroup available", pciDev.Name)
+		}
 	}
 
 	key := fmt.Sprintf("%s-%s", pciDev.Status.NodeName, pciDev.Status.Address)
@@ -168,4 +175,29 @@ func (pdc *pciDeviceClaimValidator) verifyBaremetalGPUDeviceClaim(pciClaimObj *d
 		return fmt.Errorf("PCI GPU Device %s is already in use on node %s for baremetal workloads", pciClaimObj.Spec.Address, pciClaimObj.Spec.NodeName)
 	}
 	return nil
+}
+
+// iommuGroupCreatedOnProbe reports whether a device without an IOMMU group can still be claimed.
+// arm64 kernels (ACPI/IORT) create the IOMMU group of a device when a driver probes it, so a device
+// without a driver has no group even though the IOMMU is enabled. The claim is accepted on arm64
+// nodes where other devices have a group: the controller binds vfio-pci and the group appears.
+func (pdc *pciDeviceClaimValidator) iommuGroupCreatedOnProbe(pciDev *devicesv1beta1.PCIDevice) (bool, error) {
+	node, err := pdc.nodeCache.Get(pciDev.Status.NodeName)
+	if err != nil {
+		return false, err
+	}
+	if node.Labels[corev1.LabelArchStable] != "arm64" {
+		return false, nil
+	}
+
+	devices, err := pdc.deviceCache.List(labels.SelectorFromSet(labels.Set{devicesv1beta1.NodeKeyName: pciDev.Status.NodeName}))
+	if err != nil {
+		return false, err
+	}
+	for _, device := range devices {
+		if device.Status.IOMMUGroup != "" {
+			return true, nil
+		}
+	}
+	return false, nil
 }

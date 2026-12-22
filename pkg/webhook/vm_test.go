@@ -8,6 +8,7 @@ import (
 	harvfake "github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
 	"github.com/rancher/wrangler/v3/pkg/patch"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/json"
 	kubevirtv1 "kubevirt.io/api/core/v1"
@@ -818,4 +819,65 @@ func Test_VMWithMixedUSBAndPCIDevices(t *testing.T) {
 	newPCIDeviceClaimObj, err := vmPCIMutator.pciClaimCache.Get(node1dev2.Name)
 	assert.NoError(err, "expect no error while looking up claim for node1dev2")
 	assert.Equal(node1dev1Claim.Spec.UserName, newPCIDeviceClaimObj.Spec.UserName, "expected username to be copied")
+}
+
+func Test_VMCreate_HostDeviceWithoutIommuGroup(t *testing.T) {
+	assert := require.New(t)
+	// on arm64 an unbound device has no IOMMU group until vfio-pci probes it, and neither do the
+	// other unbound devices on the node
+	unboundGPU := &devicesv1beta1.PCIDevice{
+		ObjectMeta: metav1.ObjectMeta{Name: "node1-000001000"},
+		Status: devicesv1beta1.PCIDeviceStatus{
+			Address:      "0000:01:00.0",
+			NodeName:     "node1",
+			ResourceName: "nvidia.com/GA107GL_A2___A16",
+		},
+	}
+	unboundDPUFunction := &devicesv1beta1.PCIDevice{
+		ObjectMeta: metav1.ObjectMeta{Name: "node1-000101003"},
+		Status: devicesv1beta1.PCIDeviceStatus{
+			Address:      "0001:01:00.3",
+			NodeName:     "node1",
+			ResourceName: "mellanox.com/MT42822_BLUEFIELD2_SOC_MANAGEMENT_INTERFACE",
+		},
+	}
+	unboundGPUClaim := &devicesv1beta1.PCIDeviceClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: unboundGPU.Name},
+		Spec: devicesv1beta1.PCIDeviceClaimSpec{
+			UserName: "admin",
+			NodeName: "node1",
+			Address:  unboundGPU.Status.Address,
+		},
+	}
+	fakeClient := fake.NewSimpleClientset(unboundGPU, unboundDPUFunction, unboundGPUClaim)
+	harvClient := harvfake.NewSimpleClientset()
+	vmPCIMutator := &vmPCIMutator{
+		deviceCache:    fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices),
+		pciClaimCache:  fakeclients.PCIDeviceClaimsCache(fakeClient.DevicesV1beta1().PCIDeviceClaims),
+		pciClaimClient: fakeclients.PCIDeviceClaimsClient(fakeClient.DevicesV1beta1().PCIDeviceClaims),
+		vmiCache:       fakeclients.VirtualMachineInstanceCache(harvClient.KubevirtV1().VirtualMachineInstances),
+	}
+
+	newVM := &kubevirtv1.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-create-vm", Namespace: "default"},
+		Spec: kubevirtv1.VirtualMachineSpec{
+			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+				Spec: kubevirtv1.VirtualMachineInstanceSpec{
+					Domain: kubevirtv1.DomainSpec{
+						Devices: kubevirtv1.Devices{
+							HostDevices: []kubevirtv1.HostDevice{
+								{Name: unboundGPU.Name, DeviceName: unboundGPU.Status.ResourceName},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	patchOps, err := vmPCIMutator.Create(nil, newVM)
+	assert.NoError(err)
+	assert.Empty(patchOps, "expected no other device to be added to the VM")
+	_, err = vmPCIMutator.pciClaimCache.Get(unboundDPUFunction.Name)
+	assert.True(apierrors.IsNotFound(err), "expected no claim for a device that only shares an empty IOMMU group")
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -43,10 +44,9 @@ var (
 )
 
 const (
-	vfioPCIDriver     = "vfio-pci"
-	DefaultNS         = "harvester-system"
-	KubevirtCR        = "kubevirt"
-	vfioPCIDriverPath = "/sys/bus/pci/drivers/vfio-pci"
+	vfioPCIDriver = "vfio-pci"
+	DefaultNS     = "harvester-system"
+	KubevirtCR    = "kubevirt"
 )
 
 type Controller struct {
@@ -217,6 +217,20 @@ func checkModulesExists(filename string, modules []string) (bool, error) {
 }
 
 func bindDeviceToVFIOPCIDriver(pd *v1beta1.PCIDevice) error {
+	vfioPCIDriverPath := pciDriverPath(vfioPCIDriver)
+	if deviceBoundToDriver(vfioPCIDriverPath, pd.Status.Address) {
+		return nil
+	}
+
+	// Prefer driver_override + drivers_probe: it only affects this device, and the kernel attaches the
+	// device to its IOMMU during the probe. On kernels that create IOMMU groups at probe time (for
+	// example arm64 with ACPI/IORT), a device without a driver has no IOMMU group until this happens.
+	logrus.Infof("Binding device %s [%s] to vfio-pci with driver_override", pd.Name, pd.Status.Address)
+	if err := writeSysfs(filepath.Join(pciDevicePath(pd.Status.Address), "driver_override"), vfioPCIDriver); err != nil {
+		logrus.Warnf("error setting driver_override on %s: %v", pd.Status.Address, err)
+	} else if err := probeDevice(pd.Status.Address); err != nil {
+		logrus.Warnf("error probing device %s: %v", pd.Status.Address, err)
+	}
 	if deviceBoundToDriver(vfioPCIDriverPath, pd.Status.Address) {
 		return nil
 	}
@@ -224,9 +238,9 @@ func bindDeviceToVFIOPCIDriver(pd *v1beta1.PCIDevice) error {
 	vendorID := pd.Status.VendorID
 	deviceID := pd.Status.DeviceID
 	id := fmt.Sprintf("%s %s", vendorID, deviceID)
-	logrus.Infof("Binding device %s [%s] to vfio-pci", pd.Name, id)
+	logrus.Infof("Binding device %s [%s] to vfio-pci with new_id (device is bound to %q)", pd.Name, id, boundDriver(pd.Status.Address))
 
-	newIDFile, err := os.OpenFile("/sys/bus/pci/drivers/vfio-pci/new_id", os.O_WRONLY, 0200)
+	newIDFile, err := os.OpenFile(filepath.Join(vfioPCIDriverPath, "new_id"), os.O_WRONLY, 0200)
 	if err != nil {
 		return fmt.Errorf("error opening new_id file: %v", err)
 	}
@@ -237,7 +251,7 @@ func bindDeviceToVFIOPCIDriver(pd *v1beta1.PCIDevice) error {
 	}
 
 	logrus.Infof("Binding device %s vfio-pci", pd.Status.Address)
-	file, err := os.OpenFile("/sys/bus/pci/drivers/vfio-pci/bind", os.O_WRONLY, 0200)
+	file, err := os.OpenFile(filepath.Join(vfioPCIDriverPath, "bind"), os.O_WRONLY, 0200)
 	if err != nil {
 		return fmt.Errorf("error opening bind file: %s", err)
 	}
@@ -257,15 +271,21 @@ func bindDeviceToVFIOPCIDriver(pd *v1beta1.PCIDevice) error {
 // Enabling passthrough for a PCI Device requires two steps:
 // 1. Bind the device to the vfio-pci driver in the host
 // 2. Add device to DevicePlugin so KubeVirt will recognize it
-func (h Handler) enablePassthrough(pd *v1beta1.PCIDevice) error {
+func (h Handler) enablePassthrough(pd *v1beta1.PCIDevice) (*v1beta1.PCIDevice, error) {
 	err := bindDeviceToVFIOPCIDriver(pd)
 	if err != nil {
-		return err
+		return pd, err
 	}
 	pdCopy := pd.DeepCopy()
 	pdCopy.Status.KernelDriverInUse = vfioPCIDriver
-	_, err = h.pdClient.UpdateStatus(pdCopy)
-	return err
+	// the IOMMU group may only exist, or may have a new number, once the device is bound. If the
+	// lookup fails, reconcilePCIDeviceClaims refreshes the group on the next attempt.
+	if group, err := getGroupMap(pd.Status.Address); err == nil {
+		pdCopy.Status.IOMMUGroup = group
+	} else {
+		logrus.Warnf("error looking up the IOMMU group of %s after binding vfio-pci: %v", pd.Status.Address, err)
+	}
+	return h.pdClient.UpdateStatus(pdCopy)
 }
 
 // disablePassthrough will unbind and bind device to the original driver
@@ -275,13 +295,27 @@ func (h *Handler) disablePassthrough(pd *v1beta1.PCIDevice) error {
 		return fmt.Errorf("failed unbinding driver: (%s)", err)
 	}
 
+	if err := clearDriverOverride(pd.Status.Address); err != nil {
+		return fmt.Errorf("failed clearing driver_override: (%s)", err)
+	}
+
 	return h.bindDeviceToOriginalDriver(pd)
+}
+
+// clearDriverOverride removes a driver_override set by bindDeviceToVFIOPCIDriver, so that the
+// original driver can bind the device again.
+func clearDriverOverride(addr string) error {
+	err := writeSysfs(filepath.Join(pciDevicePath(addr), "driver_override"), "\n")
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
 }
 
 // This function unbinds the device with PCI Address addr from the given driver
 // NOTE: this function assumes that addr is on THIS NODE, only call for PCI addrs on this node
 func unbindDeviceFromDriver(addr string, driver string) error {
-	driverPath := fmt.Sprintf("/sys/bus/pci/drivers/%s", driver)
+	driverPath := pciDriverPath(driver)
 	// Check if device at addr is already bound to driver
 	if !deviceBoundToDriver(driverPath, addr) {
 		return nil
@@ -382,8 +416,11 @@ func (h *Handler) cleanupIndividualDeviceResourceName(pd *v1beta1.PCIDevice) err
 	return err
 }
 
+// getGroupMap looks up the IOMMU group of a PCI address. Unit tests replace it.
+var getGroupMap = iommu.GetGroupMap
+
 func checkGroupMap(pd *v1beta1.PCIDevice) error {
-	group, err := iommu.GetGroupMap(pd.Status.Address)
+	group, err := getGroupMap(pd.Status.Address)
 	if err != nil {
 		return err
 	}
@@ -392,6 +429,29 @@ func checkGroupMap(pd *v1beta1.PCIDevice) error {
 		return fmt.Errorf("group mismatch: sys %s pd %s", group, pd.Status.IOMMUGroup)
 	}
 	return nil
+}
+
+// refreshIOMMUGroup records the IOMMU group that the kernel reports for the device in the PCIDevice
+// status. Without overwrite, it only fills in an empty status group, for example when the group was
+// created by binding vfio-pci and an earlier lookup failed. A device without a group is left as is.
+func (h *Handler) refreshIOMMUGroup(pd *v1beta1.PCIDevice, overwrite bool) (*v1beta1.PCIDevice, error) {
+	if pd.Status.IOMMUGroup != "" && !overwrite {
+		return pd, nil
+	}
+	group, err := getGroupMap(pd.Status.Address)
+	if err != nil {
+		if errors.Is(err, iommu.ErrGroupNotFound) {
+			return pd, nil
+		}
+		return pd, err
+	}
+	if group == pd.Status.IOMMUGroup {
+		return pd, nil
+	}
+	logrus.Infof("recording IOMMU group %s for pcidevice %s (was %q)", group, pd.Name, pd.Status.IOMMUGroup)
+	pdCopy := pd.DeepCopy()
+	pdCopy.Status.IOMMUGroup = group
+	return h.pdClient.UpdateStatus(pdCopy)
 }
 
 func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCIDeviceClaim, error) {
@@ -416,9 +476,22 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 	if pd == nil {
 		return pdc, err
 	}
+	// driver the device uses before passthrough, recorded as KernelDriverToUnbind
+	driverBeforePassthrough := driverBeforePassthroughOf(pd)
 
-	if err := checkGroupMap(pd); err != nil {
+	pd, err = h.refreshIOMMUGroup(pd, false)
+	if err != nil {
 		return pdc, err
+	}
+
+	groupErr := checkGroupMap(pd)
+	if groupErr != nil {
+		// Some kernels (for example arm64 with ACPI/IORT) create the IOMMU group of a device only when
+		// a driver probes it. Bind the device to vfio-pci first, then check the group again.
+		if !errors.Is(groupErr, iommu.ErrGroupNotFound) || skipDeviceBindingOp(pdc) {
+			return pdc, groupErr
+		}
+		logrus.Infof("pcidevice %s has no IOMMU group, binding it to vfio-pci before checking again", pd.Name)
 	}
 
 	// When DisableResourcePooling is set, persist the per-device resource name on the
@@ -445,9 +518,19 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 	// for certain devices like nvidia vGPUs on kernel 6.8+ the vGPU is passed
 	// through as a normal PCIdevice but we need to skip binding to vfio driver
 	if !skipDeviceBindingOp(pdc) {
-		err = h.attemptToEnablePassthrough(pd, pdc)
+		pd, err = h.attemptToEnablePassthrough(pd, pdc)
 		if err != nil {
 			return pdc, err
+		}
+		if groupErr != nil {
+			// the group was missing before the bind, so record whatever group the bind created
+			pd, err = h.refreshIOMMUGroup(pd, true)
+			if err != nil {
+				return pdc, err
+			}
+			if err := checkGroupMap(pd); err != nil {
+				return pdc, err
+			}
 		}
 	} else {
 		// because device is not going to be bound to vfio
@@ -482,7 +565,7 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 
 	if !pdcCopy.Status.PassthroughEnabled {
 		pdcCopy.Status.PassthroughEnabled = true
-		pdcCopy.Status.KernelDriverToUnbind = pd.Status.KernelDriverInUse
+		pdcCopy.Status.KernelDriverToUnbind = driverBeforePassthrough
 		return h.pdcClient.UpdateStatus(pdcCopy)
 	}
 
@@ -588,14 +671,14 @@ func (h *Handler) startDevicePlugin(
 	return nil
 }
 
-func (h *Handler) attemptToEnablePassthrough(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) error {
-	if !deviceBoundToDriver(vfioPCIDriverPath, pd.Status.Address) {
+func (h *Handler) attemptToEnablePassthrough(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCIDevice, error) {
+	if !deviceBoundToDriver(pciDriverPath(vfioPCIDriver), pd.Status.Address) {
 		logrus.Infof("Enabling passthrough for PDC: %s", pdc.Name)
 		// Only unbind from driver is a driver is currently in use
 		if strings.TrimSpace(pd.Status.KernelDriverInUse) != "" {
 			err := unbindDeviceFromDriver(pd.Status.Address, pd.Status.KernelDriverInUse)
 			if err != nil {
-				return err
+				return pd, err
 			}
 		}
 
@@ -603,19 +686,33 @@ func (h *Handler) attemptToEnablePassthrough(pd *v1beta1.PCIDevice, pdc *v1beta1
 		if ok {
 			err := unbindDeviceFromDriver(pd.Status.Address, originalDriver)
 			if err != nil {
-				return err
+				return pd, err
 			}
 		}
 		// Enable PCI Passthrough by binding the device to the vfio-pci driver
-		err := h.enablePassthrough(pd)
+		updated, err := h.enablePassthrough(pd)
 		if err != nil {
-			return err
+			return pd, err
 		}
+		pd = updated
 	}
 
 	pdc.Status.PassthroughEnabled = true
-	return nil
+	return pd, nil
 
+}
+
+// driverBeforePassthroughOf returns the driver the device used before passthrough.
+// A reconcile that retries after the device was already bound to vfio-pci sees
+// vfio-pci in the status, so fall back to the driver recorded at discovery.
+func driverBeforePassthroughOf(pd *v1beta1.PCIDevice) string {
+	driver := pd.Status.KernelDriverInUse
+	if driver == vfioPCIDriver {
+		if original := pd.Annotations[v1beta1.PciDeviceDriver]; original != "" && original != vfioPCIDriver {
+			return original
+		}
+	}
+	return driver
 }
 
 func (h *Handler) unbindOrphanedPCIDevices() error {
@@ -632,9 +729,21 @@ func (h *Handler) unbindOrphanedPCIDevices() error {
 		return err
 	}
 	for _, pd := range orphanedPCIDevices.Items {
-		if err := unbindDeviceFromDriver(pd.Status.Address, vfioPCIDriver); err != nil {
+		if err := unbindOrphanedPCIDevice(pd.Status.Address); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// unbindOrphanedPCIDevice unbinds an unclaimed device from vfio-pci and clears the driver_override
+// set by bindDeviceToVFIOPCIDriver, so that its native driver can bind it again.
+func unbindOrphanedPCIDevice(addr string) error {
+	if err := unbindDeviceFromDriver(addr, vfioPCIDriver); err != nil {
+		return err
+	}
+	if err := clearDriverOverride(addr); err != nil {
+		return fmt.Errorf("failed clearing driver_override of %s: %w", addr, err)
 	}
 	return nil
 }
