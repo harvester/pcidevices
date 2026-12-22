@@ -80,12 +80,10 @@ type DeviceStarter struct {
 	backoff  []time.Duration
 }
 
-func (dp *PCIDevicePlugin) GetPCIDevices() []*PCIDevice {
-	return dp.pcidevs
-}
-
 // Not adding more data to the struct, it's big enough already
 func (dp *PCIDevicePlugin) GetCount() int {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
 	var count int
 	for _, dev := range dp.devs {
 		if dev.Health == pluginapi.Healthy {
@@ -218,7 +216,8 @@ func (dp *PCIDevicePlugin) ListAndWatch(_ *pluginapi.Empty, s pluginapi.DevicePl
 	}()
 
 	emptyList := []*pluginapi.Device{}
-	err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs})
+	// never hold dp.lock across s.Send: it can block on gRPC flow control
+	err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.snapshotDevices()})
 	if err != nil {
 		return err
 	}
@@ -226,15 +225,11 @@ func (dp *PCIDevicePlugin) ListAndWatch(_ *pluginapi.Empty, s pluginapi.DevicePl
 	for {
 		select {
 		case devHealth := <-dp.health:
-			for _, dev := range dp.devs {
-				if devHealth.DevID == dev.ID {
-					dev.Health = devHealth.Health
-				}
-			}
-			if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs}); err != nil {
+			devs := dp.updateHealth(devHealth)
+			if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: devs}); err != nil {
 				return err
 			}
-			logrus.Debugf("Sending ListAndWatchResponse for device with dpi.devs = %v", dp.devs)
+			logrus.Debugf("Sending ListAndWatchResponse for device with dpi.devs = %v", devs)
 		case <-dp.stop:
 			done = true
 		case <-dp.done:
@@ -258,19 +253,20 @@ func (dp *PCIDevicePlugin) Allocate(_ context.Context, r *pluginapi.AllocateRequ
 	resourceNameEnvVar := util.ResourceNameToEnvVar(PCIResourcePrefix, dp.resourceName)
 	allocatedDevices := []string{}
 	resp := new(pluginapi.AllocateResponse)
+	iommuToPCIMap := dp.snapshotIOMMUMap()
 	containerResponse := new(pluginapi.ContainerAllocateResponse)
 
 	for _, request := range r.ContainerRequests {
 		deviceSpecs := make([]*pluginapi.DeviceSpec, 0)
 		for _, devID := range request.DevicesIDs {
 			// translate device's iommu group to its pci address
-			logrus.Debugf("looking up deviceID %s in map %v", devID, dp.iommuToPCIMap)
-			iommuGroup, exist := dp.iommuToPCIMap[devID] // not finding device ids
+			logrus.Debugf("looking up deviceID %s in map %v", devID, iommuToPCIMap)
+			iommuGroup, exist := iommuToPCIMap[devID] // not finding device ids
 			if exist {
 				// if device exists, check if there other devices
 				// in the same iommuGroup, and append these too
 				allocatedDevices = append(allocatedDevices, devID)
-				for devPCIAddress, ig := range dp.iommuToPCIMap {
+				for devPCIAddress, ig := range iommuToPCIMap {
 					if ig == iommuGroup {
 						allocatedDevices = append(allocatedDevices, devPCIAddress)
 					}
@@ -289,6 +285,47 @@ func (dp *PCIDevicePlugin) Allocate(_ context.Context, r *pluginapi.AllocateRequ
 	}
 	logrus.Debugf("Allocate response %v", resp)
 	return resp, nil
+}
+
+// The helpers below copy shared plugin state under dp.lock, so callers can
+// iterate or send it without holding the lock and without racing AddDevice.
+
+// snapshotDevices returns a deep copy of dp.devs.
+func (dp *PCIDevicePlugin) snapshotDevices() []*pluginapi.Device {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	return dp.snapshotDevicesLocked()
+}
+
+func (dp *PCIDevicePlugin) snapshotDevicesLocked() []*pluginapi.Device {
+	devs := make([]*pluginapi.Device, 0, len(dp.devs))
+	for _, dev := range dp.devs {
+		devs = append(devs, &pluginapi.Device{ID: dev.ID, Health: dev.Health, Topology: dev.Topology})
+	}
+	return devs
+}
+
+// updateHealth applies a health update and returns a snapshot of all devices.
+func (dp *PCIDevicePlugin) updateHealth(h deviceHealth) []*pluginapi.Device {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	for _, dev := range dp.devs {
+		if h.DevID == dev.ID {
+			dev.Health = h.Health
+		}
+	}
+	return dp.snapshotDevicesLocked()
+}
+
+// snapshotIOMMUMap returns a copy of iommuToPCIMap.
+func (dp *PCIDevicePlugin) snapshotIOMMUMap() map[string]string {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	m := make(map[string]string, len(dp.iommuToPCIMap))
+	for k, v := range dp.iommuToPCIMap {
+		m[k] = v
+	}
+	return m
 }
 
 func (dp *PCIDevicePlugin) healthCheck() error {
@@ -318,9 +355,11 @@ func (dp *PCIDevicePlugin) healthCheck() error {
 	}
 
 	// probe all devices
-	for _, dev := range dp.devs {
+	devs := dp.snapshotDevices()
+	iommuToPCIMap := dp.snapshotIOMMUMap()
+	for _, dev := range devs {
 		// get iommuGroup from PCI Addr
-		for pciAddr, iommuGroup := range dp.iommuToPCIMap {
+		for pciAddr, iommuGroup := range iommuToPCIMap {
 			if pciAddr == dev.ID {
 				vfioDevice := filepath.Join(devicePath, iommuGroup)
 				err = watcher.Add(vfioDevice)
