@@ -167,13 +167,20 @@ func generateProfile(profileInfo string) (v1beta1.MigProfiles, string, string, e
 	profile := v1beta1.MigProfiles{}
 	elements := strings.Split(profileInfo, ",")
 	// format of string will be of form
-	// [0 MIG 1g.5gb 19 7/7 4.75 No 14 0 0]
-	profile.Name = fmt.Sprintf("%s %s", elements[1], elements[2])
-	profile.ID, err = strconv.Atoi(elements[3])
-	if err != nil {
-		return profile, "", "", fmt.Errorf("error converting profile id %s to string: %w", elements[3], err)
+	// [0 MIG 1g.5gb 19 7/7 4.75 No 14 0 0] or [0 MIG 1g.23gb+me 19 7/7 23 No 14 0 0]
+	if len(elements) < 5 {
+		return profile, "", "", fmt.Errorf("unexpected profile info format: %s", profileInfo)
 	}
-	capacity := strings.Split(elements[4], "/")
+
+	profile.Name = fmt.Sprintf("%s %s", strings.TrimSpace(elements[1]), strings.TrimSpace(elements[2]))
+	profile.ID, err = strconv.Atoi(strings.TrimSpace(elements[3]))
+	if err != nil {
+		return profile, "", "", fmt.Errorf("error converting profile id %s to int: %w", elements[3], err)
+	}
+	capacity := strings.Split(strings.TrimSpace(elements[4]), "/")
+	if len(capacity) < 2 {
+		return profile, "", "", fmt.Errorf("unexpected capacity format: %s", elements[4])
+	}
 	// return profile, available profile capacity, total profile capacity
 	return profile, capacity[0], capacity[1], nil
 }

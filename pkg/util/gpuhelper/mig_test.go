@@ -137,3 +137,43 @@ func Test_GenerateComputeInstanceList(t *testing.T) {
 	assert.Len(computeInstanceList, 1, "expected to find 1 element in compute instance list")
 	t.Log(computeInstanceList)
 }
+
+func Test_generateProfile_Robustness(t *testing.T) {
+	assert := require.New(t)
+
+	// Case 1: Standard profile
+	profile, avail, total, err := generateProfile("0,MIG,1g.5gb,19,7/7,4.75,No,14,0,0")
+	assert.NoError(err)
+	assert.Equal("MIG 1g.5gb", profile.Name)
+	assert.Equal(19, profile.ID)
+	assert.Equal("7", avail)
+	assert.Equal("7", total)
+
+	// Case 2: Modern profile with media engine suffix (+me)
+	profile, avail, total, err = generateProfile("0,MIG,1g.23gb+me,20,1/1,22.50,No,14,1,1,0")
+	assert.NoError(err)
+	assert.Equal("MIG 1g.23gb+me", profile.Name)
+	assert.Equal(20, profile.ID)
+	assert.Equal("1", avail)
+	assert.Equal("1", total)
+
+	// Case 3: Large Blackwell B200 profile
+	profile, avail, total, err = generateProfile("0,MIG,7g.180gb,0,1/1,180.00,No,98,5,1,1")
+	assert.NoError(err)
+	assert.Equal("MIG 7g.180gb", profile.Name)
+	assert.Equal(0, profile.ID)
+	assert.Equal("1", avail)
+	assert.Equal("1", total)
+
+	// Case 4: Malformed input (fewer than 5 elements)
+	_, _, _, err = generateProfile("0,MIG,short")
+	assert.Error(err, "expected error for short input")
+
+	// Case 5: Non-numeric profile ID
+	_, _, _, err = generateProfile("0,MIG,1g.5gb,invalid_id,7/7")
+	assert.Error(err, "expected error for non-numeric ID")
+
+	// Case 6: Invalid capacity format (missing /)
+	_, _, _, err = generateProfile("0,MIG,1g.5gb,19,invalid_capacity")
+	assert.Error(err, "expected error for invalid capacity")
+}
